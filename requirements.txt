@@ -1,0 +1,9 @@
+aiohttp>=3.9
+huggingface_hub>=0.34
+hf_transfer
+transformers>=4.57
+accelerate
+pillow
+edge-tts>=7.0
+vastai
+piper-tts

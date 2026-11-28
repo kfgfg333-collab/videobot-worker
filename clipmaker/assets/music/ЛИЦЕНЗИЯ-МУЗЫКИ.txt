@@ -1,0 +1,19 @@
+Фоновая музыка для клипов
+
+Треки с префиксами hype_, epic_, tense_, funny_, chill_ взяты из библиотеки FreePD.com
+(музыка Кевина Маклауда и других авторов, переданная в общественное достояние, лицензия CC0 1.0:
+https://creativecommons.org/publicdomain/zero/1.0/). Сайт FreePD закрыт в 2025 году;
+файлы скачаны из его архивной копии: https://archive.org/details/freepd
+
+CC0 = можно использовать в любых роликах, в том числе монетизируемых, в TikTok и YouTube,
+без указания автора и без отчислений.
+
+Настроение по префиксу (программа подбирает трек под настроение момента):
+  hype_   драйв      — Beat One, Hippety Hop, Funky Energy Loop
+  epic_   эпик       — Video Game Blockbuster, Epic Boss Battle, Heroic Adventure
+  tense_  напряжение — Action Strike, Driving Concern, Guerilla Tactics
+  funny_  смешное    — Going Bananas, Managing Mischief
+  chill_  спокойное  — Chronos, Be Chillin
+
+bike.mp3 и cyberpunk-1.mp3 добавлены пользователем раньше (без префикса — запасные).
+Скачано 2026-11-27.

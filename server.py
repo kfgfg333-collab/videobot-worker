@@ -1,0 +1,236 @@
+"""HTTP-сервер заданий на GPU-машине.
+
+POST /task/start  {"step": "...", "payload": {...}}      → {"task_id": "..."}
+POST /task/status {"task_id": "..."}                     → {"state", "progress", "billable_seconds", "result"?, "error"?}
+POST /task/cancel {"task_id": "..."}                     → {"ok": bool}
+GET  /health                                             → {"ok": true, "queue": N}
+
+Задания выполняются строго по одному (одна видеокарта). Файлы результата отдаются в base64 внутри status,
+когда state == "done". billable_seconds — время, которое машина реально работала над заданием.
+
+Авторизация: заголовок Authorization: Bearer $WORKER_TOKEN (если WORKER_TOKEN задан).
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import os
+import time
+import traceback
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from aiohttp import web
+
+# Секреты машины (ключ ElevenLabs и т.п.) лежат в worker.env рядом — его кладёт деплой по SSH, в git его нет.
+_env_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "worker.env")
+if os.path.exists(_env_file):
+    for _line in open(_env_file, encoding="utf-8"):
+        _k, _, _v = _line.strip().partition("=")
+        if _k and not _k.startswith("#") and _v:
+            os.environ.setdefault(_k.strip(), _v.strip())
+
+if os.environ.get("FAKE_STEPS") == "1":
+    from fake_steps import STEPS
+else:
+    from steps import STEPS
+
+log = logging.getLogger("worker")
+TOKEN = os.environ.get("WORKER_TOKEN", "")
+KEEP_SEC = 2 * 3600
+# Нарезки почти всё время качают видео и монтируют на процессоре — несколько штук помещаются на одной машине.
+# Шаги Студии занимают всю видеокарту — идут строго по одному и не вместе с нарезками.
+CLIPS_PARALLEL = int(os.environ.get("CLIPS_PARALLEL", "2"))
+LIGHT_STEPS = {"noop"}
+
+
+@dataclass
+class Task:
+    id: str
+    step: str
+    payload: dict[str, Any]
+    state: str = "queued"  # queued / running / done / failed / cancelled
+    progress: str = ""
+    result: dict[str, Any] | None = None
+    error: str | None = None
+    started: float | None = None
+    finished: float | None = None
+    created: float = field(default_factory=time.time)
+
+    @property
+    def billable(self) -> int:
+        if self.started is None:
+            return 0
+        return int(round((self.finished or time.time()) - self.started))
+
+
+class Server:
+    def __init__(self) -> None:
+        self.tasks: dict[str, Task] = {}
+        self.wake = asyncio.Event()
+
+    def _auth(self, request: web.Request) -> None:
+        if TOKEN and request.headers.get("Authorization") != f"Bearer {TOKEN}":
+            raise web.HTTPUnauthorized()
+
+    async def start(self, request: web.Request) -> web.Response:
+        self._auth(request)
+        body = await request.json()
+        step = body.get("step")
+        if step not in STEPS:
+            return web.json_response({"error": f"unknown step {step}"}, status=400)
+        t = Task(id=uuid.uuid4().hex, step=step, payload=body.get("payload") or {})
+        self.tasks[t.id] = t
+        self.wake.set()
+        log.info("Задание %s (%s) в очереди", t.id, step)
+        return web.json_response({"task_id": t.id})
+
+    async def status(self, request: web.Request) -> web.Response:
+        self._auth(request)
+        body = await request.json()
+        t = self.tasks.get(body.get("task_id", ""))
+        if t is None:
+            return web.json_response({"state": "unknown"}, status=404)
+        resp: dict[str, Any] = {"state": t.state, "progress": t.progress, "billable_seconds": t.billable,
+                                "queue_position": self._position(t)}
+        if t.state == "done" and t.result is not None:
+            result = dict(t.result)
+            files = result.pop("files", {})
+            resp["result"] = result
+            resp["files"] = {name: base64.b64encode(Path(p).read_bytes()).decode() for name, p in files.items()}
+        if t.state == "failed":
+            resp["error"] = t.error
+        return web.json_response(resp)
+
+    def _position(self, t: Task) -> int:
+        if t.state != "queued":
+            return 0
+        return sum(1 for x in self.tasks.values() if x.state == "queued" and x.created < t.created)
+
+    async def cancel(self, request: web.Request) -> web.Response:
+        self._auth(request)
+        body = await request.json()
+        t = self.tasks.get(body.get("task_id", ""))
+        if t and t.state == "queued":
+            t.state = "cancelled"
+            return web.json_response({"ok": True})
+        return web.json_response({"ok": False})
+
+    async def bundle(self, request: web.Request) -> web.StreamResponse:
+        """Код сервера для новых машин пула (без секретов, логов, результатов и больших моделей Ollama)."""
+        self._auth(request)
+        here = Path(__file__).resolve().parent
+        excludes = ["--exclude=worker/work", "--exclude=worker/worker.env", "--exclude=worker/*.log",
+                    "--exclude=worker/clipmaker/state/cookies.txt", "--exclude=worker/clipmaker/output",
+                    "--exclude=worker/clipmaker/work", "--exclude=worker/clipmaker/models/ollama", "--exclude=worker/clipmaker/models/whisper",
+                    "--exclude=__pycache__", "--exclude=worker/.venv"]
+        proc = await asyncio.create_subprocess_exec("tar", "-czf", "-", *excludes, "-C", str(here.parent), here.name,
+                                                    stdout=asyncio.subprocess.PIPE)
+        resp = web.StreamResponse(headers={"Content-Type": "application/gzip"})
+        await resp.prepare(request)
+        assert proc.stdout
+        while chunk := await proc.stdout.read(1 << 20):
+            await resp.write(chunk)
+        await proc.wait()
+        await resp.write_eof()
+        return resp
+
+    async def health(self, request: web.Request) -> web.Response:
+        queued = [t for t in self.tasks.values() if t.state == "queued"]
+        running = [t for t in self.tasks.values() if t.state == "running"]
+        return web.json_response({"ok": True, "queue": len(queued), "running": len(running),
+                                  "running_clips": sum(1 for t in running if t.step == "clips"),
+                                  "running_studio": sum(1 for t in running if t.step not in ("clips", *LIGHT_STEPS)),
+                                  "clips_parallel": CLIPS_PARALLEL})
+
+    def _can_start(self, t: Task, running: list[Task]) -> bool:
+        if t.step in LIGHT_STEPS:
+            return True
+        clips = sum(1 for r in running if r.step == "clips")
+        heavy = sum(1 for r in running if r.step not in ("clips", *LIGHT_STEPS))
+        if t.step == "clips":
+            return heavy == 0 and clips < CLIPS_PARALLEL
+        return heavy == 0 and clips == 0
+
+    async def consumer(self) -> None:
+        """Планировщик: запускает всё, что можно запустить, в порядке очереди."""
+        while True:
+            running = [t for t in self.tasks.values() if t.state == "running"]
+            waiting = sorted((t for t in self.tasks.values() if t.state == "queued"), key=lambda t: t.created)
+            blocked = False  # ждущий шаг Студии: нарезки после него не обгоняют его
+            for t in waiting:
+                if blocked and t.step == "clips":
+                    continue
+                if self._can_start(t, running):
+                    t.state, t.started = "running", time.time()
+                    running.append(t)
+                    asyncio.create_task(self._run(t))
+                elif t.step not in ("clips", *LIGHT_STEPS):
+                    blocked = True
+            self.wake.clear()
+            try:
+                await asyncio.wait_for(self.wake.wait(), timeout=2)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _run(self, t: Task) -> None:
+        def progress(msg: str) -> None:
+            t.progress = msg
+            log.info("[%s] %s", t.id[:8], msg)
+
+        try:
+            t.result = await STEPS[t.step](t.payload, progress)
+            t.state = "done"
+        except Exception as e:  # noqa: BLE001
+            log.exception("Задание %s упало", t.id)
+            t.state, t.error = "failed", f"{type(e).__name__}: {e}\n{traceback.format_exc()[-3000:]}"
+        finally:
+            t.finished = time.time()
+            log.info("Задание %s: %s за %s с", t.id, t.state, t.billable)
+            self._gc()
+            self.wake.set()
+
+    def _gc(self) -> None:
+        now = time.time()
+        for tid in [k for k, v in self.tasks.items() if v.finished and now - v.finished > KEEP_SEC]:
+            self.tasks.pop(tid, None)
+        # Чистим старые файлы результатов, иначе диск машины забьётся за несколько дней
+        import shutil
+
+        here = Path(__file__).resolve().parent
+        for root in (Path(os.environ.get("WORK_DIR", "/workspace/work")), here / "clipmaker" / "output",
+                     here / "clipmaker" / "work"):
+            if not root.exists():
+                continue
+            for p in root.iterdir():
+                try:
+                    if now - p.stat().st_mtime > KEEP_SEC + 600:
+                        shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def make_app() -> web.Application:
+    srv = Server()
+    app = web.Application(client_max_size=200 * 1024 * 1024)
+    app.router.add_post("/task/start", srv.start)
+    app.router.add_post("/task/status", srv.status)
+    app.router.add_post("/task/cancel", srv.cancel)
+    app.router.add_get("/health", srv.health)
+    app.router.add_get("/bundle", srv.bundle)
+
+    async def on_start(_app: web.Application) -> None:
+        _app["consumer"] = asyncio.create_task(srv.consumer())
+        log.info("Studio worker ready")  # эту строку ждёт PyWorker Vast (on_load)
+
+    app.on_startup.append(on_start)
+    return app
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+                        handlers=[logging.StreamHandler(), logging.FileHandler(os.environ.get("WORKER_LOG", "/workspace/worker.log"))])
+    web.run_app(make_app(), host=os.environ.get("WORKER_HOST", "0.0.0.0"), port=int(os.environ.get("WORKER_PORT", "8000")))

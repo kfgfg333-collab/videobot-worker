@@ -1,0 +1,458 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Клипмейкер</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%238b5cf6'/><path d='M11 9l12 7-12 7z' fill='%23fff'/></svg>">
+<style>
+  :root {
+    --bg: #0b0a10;
+    --panel: #15121d;
+    --panel-2: #1d1828;
+    --line: #2c2540;
+    --text: #ece8f5;
+    --muted: #9a92b0;
+    --accent: #8b5cf6;
+    --accent-2: #a78bfa;
+    --input-bg: #0f0d16;
+    --log-bg: #09080e;
+    --glow: rgba(139, 92, 246, .38);
+    --good: #3ecf8e;
+    --bad: #ff5d5d;
+    --warn: #f5c04a;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif; }
+  button, input, select { font: inherit; color: inherit; }
+  a { color: var(--accent-2); }
+
+  header { display: flex; align-items: center; gap: 16px; padding: 14px 22px;
+    border-bottom: 1px solid var(--line); background: linear-gradient(90deg, #110e1b 0%, #1a142b 55%, #110e1b 100%);
+    position: sticky; top: 0; z-index: 5; flex-wrap: wrap; }
+  .logo { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 17px; letter-spacing: .2px; }
+  .logo i { width: 28px; height: 28px; border-radius: 8px; background: var(--accent);
+    box-shadow: 0 0 12px var(--glow); display: grid; place-items: center; }
+  .logo i::after { content: ""; border-left: 10px solid #fff; border-top: 6px solid transparent; border-bottom: 6px solid transparent; margin-left: 3px; }
+  .stats { display: flex; gap: 18px; color: var(--muted); }
+  .stats b { color: var(--text); font-weight: 600; }
+  .chips { margin-left: auto; display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip { padding: 3px 10px; border-radius: 99px; background: var(--panel-2); border: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+  .chip.ok::before, .chip.bad::before, .chip.warn::before { content: "●"; margin-right: 6px; }
+  .chip.ok::before { color: var(--good); } .chip.bad::before { color: var(--bad); } .chip.warn::before { color: var(--warn); }
+
+  main { display: grid; grid-template-columns: 420px 1fr; gap: 18px; padding: 18px 22px; align-items: start; }
+  @media (max-width: 980px) { main { grid-template-columns: 1fr; padding: 14px 16px; } }
+  .side { display: grid; gap: 16px; position: sticky; top: 76px; }
+  @media (max-width: 980px) { .side { position: static; } }
+
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; }
+  .card h2 { margin: 0 0 12px; font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); font-weight: 600;
+    display: flex; align-items: center; gap: 8px; }
+
+  .row { display: flex; gap: 8px; align-items: end; }
+  .stack { display: grid; gap: 10px; }
+  .opts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 10px; }
+  @media (max-width: 520px) { .opts { grid-template-columns: 1fr; } }
+  .toggles { display: flex; flex-wrap: wrap; gap: 10px 14px; grid-column: 1 / -1; padding: 2px 0; }
+  label.chk { display: inline-flex; align-items: center; gap: 6px; color: var(--text); font-size: 13px; cursor: pointer; }
+  label.chk input { accent-color: var(--accent); width: 15px; height: 15px; margin: 0; }
+  input[type=text], input[type=number], select {
+    width: 100%; background: var(--input-bg); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; outline: none; }
+  input:focus, select:focus { border-color: var(--accent); }
+  .btn { border: 1px solid var(--line); background: var(--panel-2); border-radius: 10px; padding: 9px 14px; cursor: pointer; white-space: nowrap; }
+  .btn:hover { border-color: #463a66; background: #261f35; }
+  .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600;
+    box-shadow: 0 0 18px var(--glow); }
+  .btn.primary:hover { background: var(--accent-2); border-color: var(--accent-2); }
+  .btn.danger { color: var(--bad); }
+  .btn.small { padding: 5px 10px; font-size: 12.5px; border-radius: 8px; }
+  .btn:disabled { opacity: .45; cursor: not-allowed; box-shadow: none; }
+  .btn.grow { flex: 1; }
+
+  label.f { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
+  .divider { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
+
+  .job { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; min-height: 22px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #3b3352; flex: none; }
+  .dot.run { background: var(--accent); box-shadow: 0 0 0 0 rgba(139, 92, 246, .6); animation: pulse 1.4s infinite; }
+  @keyframes pulse { 70% { box-shadow: 0 0 0 9px rgba(139, 92, 246, 0); } 100% { box-shadow: 0 0 0 0 rgba(139, 92, 246, 0); } }
+  .log { background: var(--log-bg); border: 1px solid var(--line); border-radius: 10px; height: 320px; overflow: auto; padding: 10px;
+    font: 12px/1.5 Consolas, "Cascadia Mono", monospace; white-space: pre-wrap; word-break: break-word; color: #cbc4de; }
+  .log .w { color: var(--warn); } .log .e { color: var(--bad); } .log .ok { color: var(--good); } .log .h { color: var(--accent-2); font-weight: 600; }
+
+  .toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+  .toolbar h1 { margin: 0; font-size: 20px; flex: 1; }
+  .toolbar input { width: 260px; }
+  .day { margin: 20px 0 10px; color: var(--muted); font-size: 13px; text-transform: uppercase; letter-spacing: .08em; }
+  .clips { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 16px; }
+  .clip { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; display: flex; flex-direction: column; }
+  .clip video { width: 100%; aspect-ratio: 9 / 16; background: #000; display: block; object-fit: cover; }
+  .clip .body { padding: 12px; display: grid; gap: 6px; flex: 1; }
+  .clip .title { font-weight: 600; font-size: 15px; }
+  .clip .hook { color: var(--accent-2); }
+  .clip .info { color: var(--muted); font-size: 12px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .tag { background: var(--panel-2); border-radius: 6px; padding: 1px 7px; }
+  .tag.yt { color: #ff8f8f; }
+  .tag.tw { color: #c49bff; }
+  .score { margin-left: auto; color: var(--text); font-weight: 600; }
+  .clip details { color: var(--muted); font-size: 12.5px; }
+  .clip details summary { cursor: pointer; }
+  .clip .actions { display: flex; gap: 6px; flex-wrap: wrap; padding: 0 12px 12px; }
+  .placeholder { border: 1px dashed var(--line); border-radius: var(--radius); padding: 40px; text-align: center; color: var(--muted); }
+
+  .toast { position: fixed; right: 20px; bottom: 20px; background: var(--panel-2); border: 1px solid var(--line); padding: 10px 16px;
+    border-radius: 10px; opacity: 0; transform: translateY(8px); transition: .2s; pointer-events: none; z-index: 20; max-width: 420px; }
+  .toast.show { opacity: 1; transform: none; }
+  .toast.err { border-color: var(--bad); }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo"><i></i>Клипмейкер</div>
+  <div class="stats">
+    <span>Клипов: <b id="st-clips">—</b></span>
+    <span>Видео: <b id="st-videos">—</b></span>
+    <span>Минут: <b id="st-min">—</b></span>
+  </div>
+  <div class="chips" id="health"></div>
+</header>
+
+<main>
+  <div class="side">
+    <section class="card">
+      <h2>Нарезка по ссылке</h2>
+      <div class="job"><span class="dot" id="job-dot"></span><span id="job-text">Ожидание</span></div>
+      <form class="stack" id="run-form">
+        <label class="f">Ссылка на видео YouTube или запись стрима Twitch
+          <input type="text" id="run-url" placeholder="https://www.youtube.com/watch?v=... или https://www.twitch.tv/videos/..." autocomplete="off">
+        </label>
+        <div class="opts">
+          <label class="f">Сколько клипов
+            <input type="number" id="set-clips" min="1" max="15" value="5">
+          </label>
+          <label class="f">Длина клипов
+            <select id="set-length">
+              <option value="auto">По смыслу, 1–2 мин</option>
+              <option value="short">Короткие, 30–60 с</option>
+              <option value="long">Длинные, до 3 мин</option>
+            </select>
+          </label>
+          <label class="f">Раскладка
+            <select id="set-layout">
+              <option value="auto">Авто — вебка сверху, если есть</option>
+              <option value="full">Всегда на весь экран</option>
+              <option value="split">Всегда вебка сверху</option>
+            </select>
+          </label>
+          <label class="f">Если вебки нет
+            <select id="set-nocam">
+              <option value="full">На весь экран</option>
+              <option value="blur">С размытым фоном</option>
+            </select>
+          </label>
+          <label class="f">Язык речи
+            <select id="set-lang">
+              <option value="ru">Русский</option>
+              <option value="en">Английский</option>
+              <option value="auto">Определять сам</option>
+            </select>
+          </label>
+          <label class="f">Качество исходника
+            <select id="set-quality">
+              <option value="1080">1080p — лучше</option>
+              <option value="720">720p — быстрее</option>
+            </select>
+          </label>
+          <label class="f">Субтитры: голоса
+            <select id="set-subs-speakers">
+              <option value="streamer">Только стример</option>
+              <option value="all">Все голоса</option>
+            </select>
+          </label>
+          <label class="f">Отрезок видео: с
+            <input type="text" id="set-from" placeholder="чч:мм:сс или мм:сс" autocomplete="off">
+          </label>
+          <label class="f">по
+            <input type="text" id="set-to" placeholder="чч:мм:сс или мм:сс" autocomplete="off">
+          </label>
+          <div class="toggles">
+            <label class="chk"><input type="checkbox" id="set-subs" checked> Субтитры</label>
+            <label class="chk"><input type="checkbox" id="set-hook" checked> Подводка (хук)</label>
+            <label class="chk"><input type="checkbox" id="set-music" checked> Музыка</label>
+          </div>
+        </div>
+        <div class="hint" id="length-hint" style="margin-top:0"></div>
+        <div class="row">
+          <button class="btn primary grow" id="run-btn" type="submit">Нарезать</button>
+          <button class="btn danger" id="stop-btn" type="button" disabled>Стоп</button>
+        </div>
+      </form>
+      <div class="hint">Поддерживаются видео и записи стримов YouTube (включая Shorts/youtu.be) и VOD Twitch.</div>
+      <hr class="divider">
+      <h2>Журнал</h2>
+      <div class="log" id="log"></div>
+    </section>
+  </div>
+
+  <section>
+    <div class="toolbar">
+      <h1>Готовые клипы</h1>
+      <input type="text" id="filter" placeholder="Поиск по заголовку, автору, речи">
+    </div>
+    <div id="clips"></div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+let logAfter = 0, wasRunning = false, clipsCache = [], settingsLoaded = false;
+
+function toast(msg, err = false) {
+  const t = $("toast"); t.textContent = msg; t.className = "toast show" + (err ? " err" : "");
+  clearTimeout(t._h); t._h = setTimeout(() => t.className = "toast", 3200);
+}
+async function api(path, body) {
+  const opt = body === undefined ? {} : { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) };
+  const r = await fetch(path, opt);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok || data.error) throw new Error(data.error || ("HTTP " + r.status));
+  return data;
+}
+function fmtTime(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  return d.toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
+/* ---------- health ---------- */
+async function loadHealth() {
+  try {
+    const h = await api("/api/health");
+    const chips = [
+      [h.ffmpeg ? "ok" : "bad", "ffmpeg"],
+      [h.ollama ? "ok" : "warn", h.ollama ? "LLM " + h.llm_model : "LLM выкл. — шаблонные хуки"],
+      [h.cookies ? "ok" : "warn", h.cookies ? "cookies" : "нет cookies (18+ видео)"],
+      [h.music ? "ok" : "warn", h.music ? "музыка: " + h.music : "нет музыки"],
+      ["ok", "Whisper " + h.whisper],
+    ];
+    $("health").innerHTML = chips.map(([c, t]) => `<span class="chip ${c}">${esc(t)}</span>`).join("");
+  } catch (e) { $("health").innerHTML = `<span class="chip bad">сервер недоступен</span>`; }
+}
+
+/* ---------- run / status ---------- */
+const LENGTH_HINTS = {
+  auto: "По смыслу: границы подбираются по завязке и развязке, в приоритете 60–120 с (от 30 до 150 с).",
+  short: "Короткие клипы: динамичные фрагменты 30–60 с (допустимо 25–70 с).",
+  long: "Длинные клипы: развёрнутые эпизоды 90–170 с (допустимо 60–180 с).",
+};
+
+function updateLengthHint() {
+  $("length-hint").textContent = LENGTH_HINTS[$("set-length").value] || LENGTH_HINTS.auto;
+}
+
+function collectSettings() {
+  const clips = Math.max(1, Math.min(15, parseInt($("set-clips").value, 10) || 5));
+  $("set-clips").value = clips;
+  return {
+    clips,
+    length: $("set-length").value,
+    layout: $("set-layout").value,
+    nocam: $("set-nocam").value,
+    lang: $("set-lang").value,
+    quality: $("set-quality").value,
+    subs_speakers: $("set-subs-speakers").value,
+    from: $("set-from").value.trim(),
+    to: $("set-to").value.trim(),
+    subs: $("set-subs").checked,
+    hook: $("set-hook").checked,
+    music: $("set-music").checked,
+  };
+}
+
+function applySettings(ui) {
+  if (!ui) return;
+  if (ui.clips != null) $("set-clips").value = ui.clips;
+  if (ui.length) $("set-length").value = ui.length;
+  if (ui.layout) $("set-layout").value = ui.layout;
+  if (ui.nocam) $("set-nocam").value = ui.nocam;
+  if (ui.lang) $("set-lang").value = ui.lang;
+  if (ui.quality) $("set-quality").value = String(ui.quality);
+  if (ui.subs_speakers) $("set-subs-speakers").value = ui.subs_speakers;
+  if (ui.from != null) $("set-from").value = ui.from;
+  if (ui.to != null) $("set-to").value = ui.to;
+  if (ui.subs != null) $("set-subs").checked = !!ui.subs;
+  if (ui.hook != null) $("set-hook").checked = !!ui.hook;
+  if (ui.music != null) $("set-music").checked = !!ui.music;
+  updateLengthHint();
+}
+
+async function saveSettings() {
+  updateLengthHint();
+  try { await api("/api/settings", collectSettings()); }
+  catch (err) { toast(err.message, true); }
+}
+
+async function loadStatus() {
+  const s = await api("/api/status");
+  $("st-clips").textContent = s.stats.clips;
+  $("st-videos").textContent = s.stats.videos;
+  $("st-min").textContent = s.stats.minutes;
+  const j = s.job;
+  $("job-dot").className = "dot" + (j.running ? " run" : "");
+  if (j.running) {
+    const min = Math.floor((Date.now() / 1000 - j.started) / 60);
+    $("job-text").textContent = `${j.title} · ${min} мин`;
+  } else if (j.finished) {
+    $("job-text").textContent = `Готово ${fmtTime(j.finished)} · ${j.exit_code === 0 ? "успешно" : "код " + j.exit_code}`;
+  } else {
+    $("job-text").textContent = "Ожидание";
+  }
+  $("run-btn").disabled = j.running;
+  $("stop-btn").disabled = !j.running;
+  if (!settingsLoaded && s.ui) {
+    applySettings(s.ui);
+    settingsLoaded = true;
+  }
+  if (wasRunning && !j.running) loadClips().catch(() => {});
+  wasRunning = j.running;
+}
+
+async function pollLog() {
+  try {
+    const r = await api("/api/log?after=" + logAfter);
+    if (r.lines.length) {
+      const box = $("log"); const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+      const html = r.lines.map(l => {
+        const t = l.t; let c = "";
+        if (/ОШИБКА|не удал|Traceback|Error/i.test(t)) c = "e";
+        else if (/\] ! /.test(t)) c = "w";
+        else if (/готово:|^\s+\+ |Готово клипов/.test(t)) c = "ok";
+        else if (/^[▶■$]|===/.test(t)) c = "h";
+        return `<div class="${c}">${esc(t)}</div>`;
+      }).join("");
+      box.insertAdjacentHTML("beforeend", html);
+      // Клип готов — сразу показываем его, не дожидаясь конца всей нарезки.
+      if (r.lines.some(l => /готово: .*\.mp4/.test(l.t))) loadClips().catch(() => {});
+      while (box.childElementCount > 1500) box.firstElementChild.remove();
+      if (stick) box.scrollTop = box.scrollHeight;
+      logAfter = r.lines[r.lines.length - 1].n;
+    }
+  } catch (e) {}
+}
+
+$("run-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const url = $("run-url").value.trim();
+  if (!url) { toast("Вставьте ссылку на видео", true); return; }
+  try {
+    await api("/api/run", { url, ...collectSettings() });
+    toast("Нарезка запущена");
+    loadStatus().catch(() => {});
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+for (const id of ["set-clips", "set-length", "set-layout", "set-nocam", "set-lang", "set-quality", "set-subs-speakers", "set-from", "set-to", "set-subs", "set-hook", "set-music"]) {
+  $(id).addEventListener("change", saveSettings);
+}
+updateLengthHint();
+
+$("stop-btn").addEventListener("click", async () => {
+  if (!confirm("Остановить текущую обработку?")) return;
+  try { await api("/api/stop", {}); loadStatus().catch(() => {}); }
+  catch (err) { toast(err.message, true); }
+});
+
+/* ---------- clips ---------- */
+const KIND = {
+  funny: "смешное", hype: "хайп", fail: "фейл", rage: "ярость",
+  skill: "скилл", emotional: "эмоции", story: "история", reaction: "реакция",
+  general: "момент", clutch: "клатч", ace: "эйс",
+};
+const PLATFORM = {
+  youtube: ["YouTube", "yt"],
+  twitch: ["Twitch", "tw"],
+};
+
+async function loadClips() {
+  clipsCache = await api("/api/clips");
+  renderClips();
+}
+
+function renderClips() {
+  const q = $("filter").value.trim().toLowerCase();
+  const items = clipsCache.filter(c => !q || [c.title, c.hook, c.channel, c.platform, c.transcript].join(" ").toLowerCase().includes(q));
+  if (!items.length) {
+    $("clips").innerHTML = `<div class="placeholder">${clipsCache.length ? "Ничего не найдено" : "Здесь появятся клипы после первого запуска."}</div>`;
+    return;
+  }
+  const byDay = {};
+  items.forEach(c => (byDay[c.date] ||= []).push(c));
+  $("clips").innerHTML = Object.entries(byDay).map(([day, list]) => `
+    <div class="day">${esc(day)} · ${list.length}</div>
+    <div class="clips">${list.map(clipCard).join("")}</div>`).join("");
+}
+
+function clipCard(c) {
+  const src = "/media/" + c.path.split("/").map(encodeURIComponent).join("/");
+  const link = c.link || c.source_url;
+  const plat = PLATFORM[c.platform];
+  return `<article class="clip">
+    <video src="${src}#t=4" controls preload="metadata" playsinline></video>
+    <div class="body">
+      <div class="title">${esc(c.title)}</div>
+      ${c.hook ? `<div class="hook">«${esc(c.hook)}»</div>` : ""}
+      <div class="info">
+        ${plat ? `<span class="tag ${plat[1]}">${esc(plat[0])}</span>` : ""}
+        ${c.channel ? `<span class="tag">${esc(c.channel)}</span>` : ""}
+        ${c.kind ? `<span class="tag">${esc(KIND[c.kind] || c.kind)}</span>` : ""}
+        ${c.timecode && link ? `<a href="${esc(link)}" target="_blank" rel="noopener">${esc(c.timecode)}</a>` : (link ? `<a href="${esc(link)}" target="_blank" rel="noopener">Источник</a>` : "")}
+        ${c.score != null ? `<span class="score" title="Оценка">${(+c.score).toFixed(1)}</span>` : ""}
+      </div>
+      ${c.transcript || c.reason || c.music ? `<details><summary>Подробнее</summary>
+        ${c.reason ? `<p><b>Почему:</b> ${esc(c.reason)}</p>` : ""}
+        ${c.transcript ? `<p><b>Речь:</b> ${esc(c.transcript)}</p>` : ""}
+        ${c.music ? `<p><b>Музыка:</b> ${esc(c.music)}</p>` : ""}
+      </details>` : ""}
+    </div>
+    <div class="actions">
+      <button class="btn small" data-copy="${esc(c.path)}" data-what="title">Заголовок</button>
+      <button class="btn small" data-copy="${esc(c.path)}" data-what="text">Описание и теги</button>
+      <button class="btn small" data-open="${esc(c.path)}">Папка</button>
+      <button class="btn small danger" data-del="${esc(c.path)}">Удалить</button>
+    </div>
+  </article>`;
+}
+
+$("clips").addEventListener("click", async (e) => {
+  const b = e.target.closest("button"); if (!b) return;
+  if (b.dataset.copy) {
+    const c = clipsCache.find(x => x.path === b.dataset.copy); if (!c) return;
+    const text = b.dataset.what === "title" ? c.title : (c.upload_text || c.title);
+    try { await navigator.clipboard.writeText(text); toast("Скопировано"); } catch { toast("Не удалось скопировать", true); }
+  } else if (b.dataset.open) {
+    try { await api("/api/clips/open", { path: b.dataset.open }); } catch (err) { toast(err.message, true); }
+  } else if (b.dataset.del) {
+    if (!confirm("Удалить клип и его описание с диска? Это нельзя отменить.")) return;
+    try { await api("/api/clips/delete", { path: b.dataset.del }); toast("Клип удалён"); loadClips(); }
+    catch (err) { toast(err.message, true); }
+  }
+});
+$("filter").addEventListener("input", renderClips);
+
+/* ---------- start ---------- */
+loadHealth(); loadClips(); loadStatus().catch(() => {}); pollLog();
+setInterval(() => { loadStatus().catch(() => {}); }, 2500);
+setInterval(pollLog, 1200);
+setInterval(loadHealth, 60000);
+</script>
+</body>
+</html>

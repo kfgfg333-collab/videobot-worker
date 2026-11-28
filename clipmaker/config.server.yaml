@@ -1,0 +1,80 @@
+# Сгенерировано tools/sync_clipmaker.py из config.yaml Clipmaker. Правки — там или в SERVER_OVERRIDES.
+clips:
+  count_per_stream: 5
+  min_source_minutes: 3
+  target_len: 90
+  min_len: 30
+  max_len: 150
+  prefer_min: 60
+  prefer_max: 120
+  framing: auto
+  no_cam_layout: full
+  split_ratio: 0.5
+  zoom: 1.25
+detect:
+  window: 60
+  hop: 4
+  min_gap: 120
+  audio_weight: 1.0
+  chat_weight: 0.9
+  candidates: 20
+  min_speech: 0.25
+  min_words_per_sec: 0.45
+transcribe:
+  model: large-v3-turbo
+  device: cuda
+  compute_type: float16
+  language: ru
+  prompt: ''
+  context_before: 75
+  context_after: 105
+llm:
+  enabled: true
+  base_url: http://127.0.0.1:11435
+  model: qwen3:30b-a3b-instruct-2507-q4_K_M
+  timeout: 240
+tts:
+  enabled: false
+  voice: ru_RU-dmitri-medium
+  rate: 1.08
+  expressiveness: 0.75
+  fx: radio
+music:
+  enabled: true
+  dir: assets/music
+  level_db: -26
+render:
+  width: 1080
+  height: 1920
+  fps: 30
+  crf: 20
+  preset: fast
+  punch_zoom: true
+  loudness_lufs: -14
+  hook_seconds: 3.2
+  font: Arial
+  subtitle_size: 68
+  hook_size: 96
+  watermark: false
+style:
+  font_text: Montserrat Black
+  font_title: Russo One
+  accent: '#FF8A1F'
+  text: '#FFFFFF'
+  dark: '#0B0B0F'
+  subtitle_upper: true
+  frame: true
+  frame_px: 6
+  progress_bar: false
+  progress_px: 10
+subtitles:
+  speakers: streamer
+paths:
+  work: work
+  output: output
+  state: state
+  models: models
+network:
+  proxy: ''
+  cookies_from_browser: ''
+  cookies_file: state/cookies.txt

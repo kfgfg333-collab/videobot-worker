@@ -1,0 +1,12 @@
+yt-dlp>=2025.1.1
+yt-dlp-ejs>=0.1
+faster-whisper>=1.1.0
+chat-downloader>=0.2.6
+pyyaml>=6.0
+numpy>=1.26
+requests>=2.31
+piper-tts>=1.2.0
+huggingface-hub>=0.26
+opencv-python-headless>=4.10
+nvidia-cublas-cu12
+nvidia-cudnn-cu12
