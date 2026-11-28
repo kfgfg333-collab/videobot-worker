@@ -7,6 +7,8 @@ WS=${WORKSPACE:-/workspace}
 HERE=$(cd "$(dirname "$0")" && pwd)
 export COMFY_DIR=$WS/ComfyUI WORK_DIR=$WS/work HF_HOME=$WS/hf WORKER_LOG=$WS/worker.log
 export HF_HUB_ENABLE_HF_TRANSFER=1
+# Новая загрузка через Xet в huggingface_hub 2.x падает при параллельных запросах («process() takes no keyword arguments»)
+export HF_HUB_DISABLE_XET=1
 mkdir -p "$WS" "$WORK_DIR"
 
 echo "== системные пакеты"
@@ -40,6 +42,9 @@ if [ -d "$CLIPMAKER_DIR/cs2clips" ] && [ "${SKIP_CLIPS:-0}" != "1" ]; then
     for i in $(seq 1 60); do curl -sf http://127.0.0.1:11435/api/tags >/dev/null && break; sleep 1; done
   fi
   OLLAMA_HOST=127.0.0.1:11435 ollama pull "$CLIPS_LLM"
+  # Whisper скачиваем заранее, один раз — иначе нарезка начнёт качать его параллельно из многих потоков
+  WM=$(python -c "import yaml;print(yaml.safe_load(open('$CLIPMAKER_DIR/config.server.yaml'))['transcribe']['model'])")
+  python -c "from faster_whisper import WhisperModel; WhisperModel('$WM', device='cpu', compute_type='int8', download_root='$CLIPMAKER_DIR/models/whisper')"     && echo "Whisper $WM скачан"
 fi
 
 if [ "${SKIP_STUDIO:-0}" != "1" ]; then
