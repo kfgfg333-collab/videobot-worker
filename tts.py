@@ -190,7 +190,7 @@ async def scene_voice(sc: dict, gender: str, out_dir: Path) -> tuple[Path, list[
 def split_words(words: list[Word], texts: list[str], total: float) -> list[tuple[float, float, list[Word]]]:
     """Делит озвучку целого рассказа на сцены: (начало, конец, слова с таймингом от начала сцены).
 
-    Разрез — посередине паузы между сценами, чтобы не съесть звук. Слова должны совпасть с текстом по числу.
+    Разрез внутри паузы между сценами, с маленьким запасом: длинную паузу диктора в ролик не берём. Слова должны совпасть с текстом по числу.
     """
     counts = [len(t.split()) for t in texts]
     if sum(counts) != len(words) or not all(counts):
@@ -202,7 +202,8 @@ def split_words(words: list[Word], texts: list[str], total: float) -> list[tuple
     cuts.append(total)
     out, pos = [], 0
     for i, c in enumerate(counts):
-        a, b = cuts[i], cuts[i + 1]
+        a = max(cuts[i], words[pos].start - 0.1)
+        b = min(cuts[i + 1], words[pos + c - 1].end + 0.15)
         out.append((a, b, [Word(w.text, w.start - a, w.end - a) for w in words[pos:pos + c]]))
         pos += c
     return out

@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import os
+import re
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -65,13 +66,16 @@ SCRIPT_FORMAT = """
     {
       "narration": "русский текст озвучки этой сцены, 9–13 слов",
       "visual": "English. What is in the frame: the character (call them 'the character'), action, setting, lighting, camera angle. 25-50 words. No text or captions in the image.",
-      "motion": "English. What moves during these 5 seconds and how the camera moves. 10-25 words."
+      "motion": "English. What moves during these 5 seconds and how the camera moves. 10-25 words.",
+      "hero_in_frame": true если герой виден в кадре, false если в кадре только предмет, место или крупный план
     }
   ]
 }
 Правила:
 - Ровно {n} сцен, каждая длится около 5 секунд.
-- Главный герой есть почти в каждой сцене.
+- Герой в кадре не меньше чем в двух третях сцен. В visual называй его только 'the character', без имени.
+- Если сцена про предмет, место или явление, ставь hero_in_frame: false и не упоминай в visual героя и людей.
+- Один цельный кадр: без split screen, коллажей и половин экрана, без вида изнутри тела и крупного рта.
 - Сцены связаны в одну историю, а не набор разрозненных картинок.
 - Не используй реальных знаменитостей, бренды, насилие, 18+.
 - Первая фраза — крючок: конкретное странное событие или факт. Не начинай с «Жил-был», «Представьте», «Сегодня».
@@ -80,7 +84,7 @@ SCRIPT_FORMAT = """
 - Если тема познавательная — только настоящие проверяемые факты, без выдумок.
 - Пример хорошей истории: «Старый почтальон десять лет носил письма в дом, где никто не жил.» → «Однажды дверь открыла девочка и протянула ему пачку всех этих писем.» → «На каждом конверте его же почерком было написано: прочти завтра.» Так же: событие → следствие → открытие.
 - Каждая следующая сцена меняет ситуацию: новое препятствие, решение или открытие. Финал неожиданный, но логичный.
-- visual: одно ясное действие одного-двух персонажей, без толпы и мелких предметов в руках.
+- visual: одно ясное действие одного-двух персонажей или один предмет, без толпы и мелких предметов в руках.
 - motion: ОДНО простое медленное движение героя и спокойная камера (static или slow push-in). Без бега, прыжков,
   танцев, поворотов вокруг себя, быстрых жестов, превращений и появления новых персонажей: нейросеть их искажает.
 """
@@ -127,6 +131,19 @@ def _validate_script(n: int, min_words: int = 1):
     return check
 
 
+def normalize_script(script: dict[str, Any]) -> dict[str, Any]:
+    """Отметка «герой в кадре» есть у каждой сцены; разделённый экран убираем (герой в нём раздваивается)."""
+    for s in script["scenes"]:
+        visual = re.sub(r"\bsplit[- ]?screen\b[:.,]?\s*", "", s["visual"], flags=re.I).strip()
+        s["visual"] = visual or s["visual"]
+        flag = s.get("hero_in_frame")
+        if not isinstance(flag, bool):
+            flag = True
+        # Модель забыла снять отметку или, наоборот, назвала героя в сцене «без героя»
+        s["hero_in_frame"] = flag or "the character" in s["visual"].lower()
+    return script
+
+
 async def step_script(p: dict[str, Any], progress: Progress) -> dict[str, Any]:
     n = max(1, min(15, round(int(p.get("target_seconds", 30)) / SECONDS_PER_SCENE)))
     if p.get("previous") and p.get("feedback"):
@@ -153,7 +170,7 @@ async def step_script(p: dict[str, Any], progress: Progress) -> dict[str, Any]:
             await asyncio.to_thread(writer.free_vram)
     if script is not None:
         log.info("Сценарий: %s", script.pop("_writer", None))
-        return {"script": script}
+        return {"script": normalize_script(script)}
     script = await asyncio.to_thread(llm.script_json, task + fmt, SCRIPT_SYSTEM, check, 0.8)
     # Редактор правит только придуманные нами сценарии: свой текст клиента и его правки не переписываем
     if ours and SCRIPT_EDITOR:
@@ -165,7 +182,7 @@ async def step_script(p: dict[str, Any], progress: Progress) -> dict[str, Any]:
             script = edited
         except Exception as e:  # noqa: BLE001 — черновик уже годный
             log.warning("Редактор сценария не справился, оставляю черновик: %s", e)
-    return {"script": script}
+    return {"script": normalize_script(script)}
 
 
 def editor_prompt(script: dict[str, Any], brief: str) -> str:
@@ -186,9 +203,15 @@ async def step_hero(p: dict[str, Any], progress: Progress) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------- кадры
-async def _qc_frame(hero: Path, frame: Path, visual: str) -> dict[str, Any]:
+async def _qc_frame(hero: Path | None, frame: Path, visual: str) -> dict[str, Any]:
     await _comfy.free()
     prompt = (
+        "The image is a generated frame for a video scene WITHOUT the main character.\n"
+        f"Scene description: {visual}\n"
+        "Check it strictly and answer ONLY JSON: {\"matches_scene\": bool, \"defects\": [list of serious visible defects: "
+        "people or faces that the description does not mention, broken objects, garbled text or watermarks], \"ok\": bool}. "
+        "ok = matches_scene and no serious defects."
+    ) if hero is None else (
         "Image 1 is the reference sheet of the main character. Image 2 is a generated frame for a video scene.\n"
         f"Scene description: {visual}\n"
         "Check image 2 strictly and answer ONLY JSON: {\"same_character\": bool, \"matches_scene\": bool, "
@@ -197,7 +220,8 @@ async def _qc_frame(hero: Path, frame: Path, visual: str) -> dict[str, Any]:
         "ok = same_character and matches_scene and no serious defects."
     )
     try:
-        r = await asyncio.to_thread(llm.chat_json, prompt, images=[_open_image(hero), _open_image(frame)],
+        imgs = [_open_image(frame)] if hero is None else [_open_image(hero), _open_image(frame)]
+        r = await asyncio.to_thread(llm.chat_json, prompt, images=imgs,
                                     temperature=0.0, max_new_tokens=400)
         return r if isinstance(r, dict) else {"ok": True}
     except Exception as e:  # noqa: BLE001 — проверка не должна ронять генерацию
@@ -211,20 +235,25 @@ async def step_keyframes(p: dict[str, Any], progress: Progress) -> dict[str, Any
     hero_name = await _comfy.upload_image(hero)
     files: dict[str, Path] = {}
     qc: dict[str, Any] = {}
-    scenes = p["scenes"]
+    # Сначала кадры с героем, потом без него: у них разные модели, лишняя перезагрузка стоит времени
+    scenes = sorted(p["scenes"], key=lambda s: (not s.get("hero_in_frame", True), int(s["index"])))
     for k, sc in enumerate(scenes):
         idx = int(sc["index"])
-        prompt = (f"The character from image 1, exactly the same face, hair, body and outfit. New scene: {sc['visual']} "
+        with_hero = bool(sc.get("hero_in_frame", True))
+        prompt = (f"{sc['visual']} Art style: {p['style']}. Vertical 9:16 cinematic composition, high detail, "
+                  "no people, no faces, no text, no captions.") if not with_hero else (f"The character from image 1, exactly the same face, hair, body and outfit. New scene: {sc['visual']} "
                   f"Art style: {p['style']}. Vertical 9:16 cinematic composition, high detail, no text, no captions.")
         best, verdict = None, None
         for attempt in range(1 + (QC_RETRIES if QC_ENABLED else 0)):
             progress(f"кадр {k + 1} из {len(scenes)}" + (f", попытка {attempt + 1}" if attempt else ""))
             llm.unload()
-            frame = (await _comfy.run(comfy.wf_edit(prompt, [hero_name], comfy.seed()), out / f"f{idx}"))[0]
+            wf = (comfy.wf_edit(prompt, [hero_name], comfy.seed()) if with_hero else
+                  comfy.wf_text_to_image(prompt, comfy.FRAME_W, comfy.FRAME_H, comfy.seed()))
+            frame = (await _comfy.run(wf, out / f"f{idx}"))[0]
             best = frame
             if not QC_ENABLED:
                 break
-            verdict = await _qc_frame(hero, frame, sc["visual"])
+            verdict = await _qc_frame(hero if with_hero else None, frame, sc["visual"])
             if verdict.get("ok"):
                 break
         files[f"frame_{idx:02d}.png"] = best  # type: ignore[assignment]
@@ -291,8 +320,10 @@ async def step_render(p: dict[str, Any], progress: Progress) -> dict[str, Any]:
         idx = int(sc["index"])
         frame = b64_to_file(sc["frame_png"], out / f"frame_{idx:02d}.png")
         name = await _comfy.upload_image(frame)
-        motion = (f"{sc['motion']} {sc['visual']} Art style: {p['style']}. Slow, subtle, natural motion. The face, body "
-                  "proportions, clothes and background stay stable and identical to the first frame. Steady camera.")
+        keep = ("The face, body proportions, clothes and background stay" if sc.get("hero_in_frame", True)
+                else "No people appear. The objects and background stay")
+        motion = (f"{sc['motion']} {sc['visual']} Art style: {p['style']}. Slow, subtle, natural motion. {keep} "
+                  "stable and identical to the first frame. Steady camera.")
         if sc.get("feedback"):
             motion += f" Important: {sc['feedback']}"
         clip, best = None, -1

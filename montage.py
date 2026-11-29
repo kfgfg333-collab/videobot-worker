@@ -33,15 +33,15 @@ class Scene:
     words: list[Word]
 
 
-MAX_TAIL = 0.8  # сколько картинка может идти молча после озвучки, с
+MAX_TAIL = 0.35  # сколько картинка может идти молча после озвучки, с
 
 
-def scene_length(clip_d: float, audio_d: float, pad: float = 0.35) -> float:
+def scene_length(clip_d: float, audio_d: float, pad: float = 0.2) -> float:
     """Озвучка длиннее клипа — последний кадр замирает; короче — лишний молчаливый хвост клипа обрезается."""
     return max(audio_d + pad, min(clip_d, audio_d + MAX_TAIL))
 
 
-async def build_scene(scene: Scene, out: Path, pad: float = 0.35) -> float:
+async def build_scene(scene: Scene, out: Path, pad: float = 0.2) -> float:
     clip_d = await duration(scene.clip)
     audio_d = await duration(scene.audio)
     d = scene_length(clip_d, audio_d, pad)

@@ -55,10 +55,10 @@ BAD = [
 def line_problems(line: str) -> list[str]:
     words = len(line.split())
     out = []
-    if words < 7:
-        out.append(f"слишком коротко ({words} слов, нужно 8–14)")
-    if words > 16:
-        out.append(f"слишком длинно ({words} слов, нужно 8–14)")
+    if words < 8:
+        out.append(f"слишком коротко ({words} слов, нужно 10–13)")
+    if words > 14:
+        out.append(f"слишком длинно ({words} слов, нужно 10–13)")
     return out + [name for rx, name in BAD if rx.search(line)]
 
 
@@ -204,7 +204,7 @@ def write_script(brief: str, n: int, progress: Callable[[str], None], storyboard
     def draft() -> list[str]:
         return parse_lines(ask(
             f"{EXAMPLES}\n\nТеперь твоя тема: «{brief}».\nЗамысел: {idea}\n{rule}"
-            f"Напиши текст рассказчика: ровно {n} строк «1. ...» … «{n}. ...», в каждой 8–14 слов.\n"
+            f"Напиши текст рассказчика: ровно {n} строк «1. ...» … «{n}. ...», в каждой 10–13 слов.\n"
             "Строка 1 сразу показывает странное событие или факт. Каждая следующая вытекает из прошлой. Последняя даёт разгадку "
             "или поворот. Пиши полными предложениями, в каждом кто-то что-то делает. Только строки, без пояснений.", 0.8, 700), n)
 
@@ -237,7 +237,7 @@ def write_script(brief: str, n: int, progress: Callable[[str], None], storyboard
                 + (f"Обязательно исправь: {'; '.join(notes)}.\n" if notes else "")
                 + "Прочитай как зритель, который слышит это впервые: всё ли понятно, кто что делает, нет ли провала между строками, "
                 f"ошибок и неестественных слов. Исправь только плохое, хорошее оставь дословно. Верни все {n} строк «1. ...», "
-                "в каждой 8–14 слов, без пояснений.", 0.4, 700, think=THINK), n)
+                "в каждой 10–13 слов, без пояснений.", 0.4, 700, think=THINK), n)
         except ValueError:
             break
         if sum(len(line_problems(x)) for x in fixed) <= sum(len(line_problems(x)) for x in lines):
