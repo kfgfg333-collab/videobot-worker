@@ -80,6 +80,40 @@ def _split_top_height(cfg: Config) -> int:
     return max(2, min(cfg.height - 2, top_h))
 
 
+MIN_CAM_SHARE = 0.30  # вебка занимает не меньше 30% высоты кадра
+
+
+def _cam_crop(cfg: Config, cam: FaceCam) -> tuple[int, int, int, int, int]:
+    """Верхняя полоса раскладки «вебка + игра»: (высота полосы, cw, ch, cx, cy вырезки).
+
+    Раньше вебку всегда обрезали под полосу 1080x960 (почти квадрат): у вебки 16:9
+    отрезались бока, и лицо увеличивалось в 3.5-5 раз — мыло, «растянутое» лицо.
+    Теперь полоса подстраивается под форму вебки (от 30% до split_ratio высоты кадра):
+    вебка 16:9 показывается целиком, увеличение примерно вдвое меньше, игре больше места.
+    Пропорции картинки сохраняются всегда (вырезка и полоса одной формы).
+    """
+    w = cfg.width
+    bx, by, bw, bh = cam.box
+    fx, fy, fw, fh = cam.face
+    max_h = _split_top_height(cfg)
+    min_h = round(cfg.height * MIN_CAM_SHARE)
+    min_h -= min_h % 2
+    top_h = round(w * bh / max(1, bw))
+    top_h -= top_h % 2
+    top_h = max(min(min_h, max_h), min(max_h, top_h))
+    top_ar = w / top_h
+    if bw / bh > top_ar:
+        ch = bh
+        cw = min(bw, max(2, int(round(bh * top_ar))))
+    else:
+        cw = bw
+        ch = min(bh, max(2, int(round(bw / top_ar))))
+    fcx, fcy = fx + fw / 2.0, fy + fh / 2.0
+    cx = max(bx, min(bx + bw - cw, int(round(fcx - cw / 2.0))))
+    cy = max(by, min(by + bh - ch, int(round(fcy - 0.40 * ch))))
+    return top_h, cw, ch, cx, cy
+
+
 def layout(
     cfg: Config,
     src_w: int,
@@ -90,7 +124,8 @@ def layout(
     w, h = cfg.width, cfg.height
     mode = _resolve_mode(cfg, cam, cam_timeline)
     if mode != "pad_blur":
-        top_h = _split_top_height(cfg)
+        top_h = _cam_crop(cfg, cam)[0] if (mode in ("split", "switch") and cam is not None) \
+            else _split_top_height(cfg)
         return Layout(fg_top=top_h, fg_bottom=h, width=w, height=h, mode=mode)
     fg_h = _fg_height(cfg, src_w, src_h)
     top = (h - fg_h) // 2
@@ -133,22 +168,11 @@ def _split_graph(
     split_input: bool = True,
 ) -> str:
     w, h, fps = cfg.width, cfg.height, cfg.fps
-    top_h = _split_top_height(cfg)
-    bot_h = h - top_h
     amount = 0.08
 
     bx, by, bw, bh = cam.box
-    fx, fy, fw, fh = cam.face
-    top_ar = w / top_h
-    if bw / bh > top_ar:
-        ch = bh
-        cw = min(bw, max(2, int(round(bh * top_ar))))
-    else:
-        cw = bw
-        ch = min(bh, max(2, int(round(bw / top_ar))))
-    fcx, fcy = fx + fw / 2.0, fy + fh / 2.0
-    cx = max(bx, min(bx + bw - cw, int(round(fcx - cw / 2.0))))
-    cy = max(by, min(by + bh - ch, int(round(fcy - 0.40 * ch))))
+    top_h, cw, ch, cx, cy = _cam_crop(cfg, cam)
+    bot_h = h - top_h
     top_chain = (
         f"{cam_label}fps={fps},crop={cw}:{ch}:{cx}:{cy},"
         f"scale={w}:{top_h}:flags=lanczos,unsharp=5:5:0.4:3:3:0.0,setsar=1[top]"

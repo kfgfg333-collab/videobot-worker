@@ -58,6 +58,7 @@ async def render(p: dict[str, Any], progress) -> dict[str, Any]:
     out.mkdir(parents=True, exist_ok=True)
     regen = set(p.get("regen") or [])
     files, parts, voices = {}, [], {}
+    spoken = await tts.voice_all(sorted(p["scenes"], key=lambda s: int(s["index"])), p.get("gender", "male"), out)
     for sc in sorted(p["scenes"], key=lambda s: int(s["index"])):
         i = int(sc["index"])
         if i in regen or not sc.get("clip_mp4"):
@@ -68,7 +69,7 @@ async def render(p: dict[str, Any], progress) -> dict[str, Any]:
             files[f"clip_{i:02d}.mp4"] = clip
         else:
             clip = b64_to_file(sc["clip_mp4"], out / f"old_{i:02d}.mp4")
-        audio, words, fresh = await tts.scene_voice(sc, p.get("gender", "male"), out)
+        audio, words, fresh = spoken[int(sc["index"])]
         if fresh:
             files[f"voice_{i:02d}.mp3"] = audio
         voices[str(i)] = [[w.text, round(w.start, 3), round(w.end, 3)] for w in words]

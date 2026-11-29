@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import os
 import uuid
@@ -13,6 +14,7 @@ import comfy
 import llm
 import montage
 import tts
+import writer
 
 log = logging.getLogger(__name__)
 
@@ -20,6 +22,9 @@ WORK = Path(os.environ.get("WORK_DIR", "/workspace/work"))
 QC_ENABLED = os.environ.get("QC_ENABLED", "1") == "1"
 QC_RETRIES = int(os.environ.get("QC_RETRIES", "2"))
 SECONDS_PER_SCENE = 5
+# Второй проход «редактор»: на qwen3 30B текст не улучшает (замер 29.11.2026), выключен
+WRITER = os.environ.get("WRITER", "1") == "1"  # пошаговый сценарист (writer.py)
+SCRIPT_EDITOR = os.environ.get("SCRIPT_EDITOR", "0") == "1"
 
 Progress = Callable[[str], None]
 _comfy = comfy.Comfy()
@@ -58,7 +63,7 @@ SCRIPT_FORMAT = """
   },
   "scenes": [
     {
-      "narration": "русский текст озвучки этой сцены, 6–13 слов",
+      "narration": "русский текст озвучки этой сцены, 9–13 слов",
       "visual": "English. What is in the frame: the character (call them 'the character'), action, setting, lighting, camera angle. 25-50 words. No text or captions in the image.",
       "motion": "English. What moves during these 5 seconds and how the camera moves. 10-25 words."
     }
@@ -69,10 +74,32 @@ SCRIPT_FORMAT = """
 - Главный герой есть почти в каждой сцене.
 - Сцены связаны в одну историю, а не набор разрозненных картинок.
 - Не используй реальных знаменитостей, бренды, насилие, 18+.
+- Первая фраза — крючок: конкретное странное событие или факт. Не начинай с «Жил-был», «Представьте», «Сегодня».
+- В каждой фразе есть КОНКРЕТИКА: кто что сделал, предмет, место, число или причина. Зритель с закрытыми глазами должен понять сюжет только по озвучке.
+- Запрещены афоризмы и пустые красивости: «он сам свет», «это не конец, а начало», «мир изменился», обороты «не X, а Y» и «X — это Y».
+- Если тема познавательная — только настоящие проверяемые факты, без выдумок.
+- Пример хорошей истории: «Старый почтальон десять лет носил письма в дом, где никто не жил.» → «Однажды дверь открыла девочка и протянула ему пачку всех этих писем.» → «На каждом конверте его же почерком было написано: прочти завтра.» Так же: событие → следствие → открытие.
+- Каждая следующая сцена меняет ситуацию: новое препятствие, решение или открытие. Финал неожиданный, но логичный.
+- visual: одно ясное действие одного-двух персонажей, без толпы и мелких предметов в руках.
+- motion: ОДНО простое медленное движение героя и спокойная камера (static или slow push-in). Без бега, прыжков,
+  танцев, поворотов вокруг себя, быстрых жестов, превращений и появления новых персонажей: нейросеть их искажает.
+"""
+
+EDITOR_TASK = """Ты строгий редактор коротких роликов. Вот черновик сценария (JSON):
+{draft}
+
+Тема клиента: «{brief}».
+Проверь каждую фразу озвучки и ПЕРЕПИШИ слабые, хорошие оставь:
+1. В фразе нет события, факта или причины (только красивые слова) — замени на конкретное действие или факт.
+2. Обороты «не X, а Y», «X — это Y», рубленые фразы короче 8 слов — перепиши обычным живым предложением, как в разговоре.
+3. Пересказ одними озвучками должен быть понятной историей: завязка → помеха → решение → неожиданный финал, без провалов.
+4. Ошибки русского языка, странные сочетания слов и выдуманные факты исправь.
+5. visual показывает ровно то, о чём говорит фраза; motion простой и спокойный.
+Сохрани тему, героя, число сцен и поле narrator_gender. hero.look не меняй.
 """
 
 
-def _validate_script(n: int):
+def _validate_script(n: int, min_words: int = 1):
     def check(d: Any) -> None:
         if not isinstance(d, dict):
             raise ValueError("ожидался объект")
@@ -92,8 +119,11 @@ def _validate_script(n: int):
             for k in ("narration", "visual", "motion"):
                 if not str(s.get(k, "")).strip():
                     raise ValueError(f"сцена {i + 1}: пустое поле {k}")
-            if len(s["narration"].split()) > 18:
+            words = len(s["narration"].split())
+            if words > 18:
                 raise ValueError(f"сцена {i + 1}: озвучка длиннее 18 слов")
+            if words < min_words:
+                raise ValueError(f"сцена {i + 1}: озвучка короче {min_words} слов, допиши конкретику")
     return check
 
 
@@ -109,10 +139,37 @@ async def step_script(p: dict[str, Any], progress: Progress) -> dict[str, Any]:
         task = f"Тема ролика от клиента: «{p['brief']}». Придумай сценарий."
     progress("пишу сценарий")
     await _comfy.free()
-    script = await asyncio.to_thread(
-        llm.chat_json, task + "\n" + SCRIPT_FORMAT.replace("{n}", str(n)),
-        system=SCRIPT_SYSTEM, validate=_validate_script(n), temperature=0.8)
+    fmt = "\n" + SCRIPT_FORMAT.replace("{n}", str(n))
+    ours = p.get("mode") != "own_script" and not (p.get("previous") and p.get("feedback"))
+    check = _validate_script(n, 7 if ours else 1)
+    script = None
+    if ours and WRITER:
+        try:
+            llm.unload()
+            script = await asyncio.to_thread(writer.write_script, p["brief"], n, progress, fmt, check)
+        except Exception as e:  # noqa: BLE001 — есть запасной способ
+            log.warning("Пошаговый сценарист не справился, пишу одним запросом: %s", e)
+        finally:
+            await asyncio.to_thread(writer.free_vram)
+    if script is not None:
+        log.info("Сценарий: %s", script.pop("_writer", None))
+        return {"script": script}
+    script = await asyncio.to_thread(llm.script_json, task + fmt, SCRIPT_SYSTEM, check, 0.8)
+    # Редактор правит только придуманные нами сценарии: свой текст клиента и его правки не переписываем
+    if ours and SCRIPT_EDITOR:
+        progress("редактирую сценарий")
+        try:
+            edited = await asyncio.to_thread(llm.script_json, editor_prompt(script, p.get("brief", "")) + fmt,
+                                             SCRIPT_SYSTEM, check, 0.5)
+            edited["hero"], edited["narrator_gender"] = script["hero"], script["narrator_gender"]
+            script = edited
+        except Exception as e:  # noqa: BLE001 — черновик уже годный
+            log.warning("Редактор сценария не справился, оставляю черновик: %s", e)
     return {"script": script}
+
+
+def editor_prompt(script: dict[str, Any], brief: str) -> str:
+    return EDITOR_TASK.replace("{brief}", brief).replace("{draft}", json.dumps(script, ensure_ascii=False))
 
 
 # ---------------------------------------------------------------- герой
@@ -178,19 +235,45 @@ async def step_keyframes(p: dict[str, Any], progress: Progress) -> dict[str, Any
 
 
 # ---------------------------------------------------------------- видео
-async def _qc_clip(hero: Path | None, clip: Path, work: Path) -> bool:
-    frames = await montage.sample_frames(clip, work / f"qc_{clip.stem}")
-    await _comfy.free()
-    imgs = ([_open_image(hero)] if hero else []) + [_open_image(f) for f in frames]
-    prompt = ("These are frames from a short generated video" + (" (the first image is the character reference)" if hero else "")
-              + ". Answer ONLY JSON {\"ok\": bool, \"defects\": [..]}: ok=false if there are serious deformations "
-              "(melting faces, extra limbs, body parts merging, character turning into another person).")
+QC_CLIP_PASS = 7  # оценка из 10, с которой клип принимается без повтора
+
+
+def clip_score(r: Any) -> int:
+    """Оценка 0–10 из ответа проверки. Непонятный ответ не считаем браком (повтор оплачивает клиент)."""
+    if not isinstance(r, dict):
+        return 10
     try:
-        r = await asyncio.to_thread(llm.chat_json, prompt, images=imgs, temperature=0.0, max_new_tokens=300)
-        return bool(r.get("ok", True)) if isinstance(r, dict) else True
+        score = max(0, min(10, int(r["score"])))
+    except (KeyError, TypeError, ValueError):
+        score = 10 if r.get("ok", True) else 4
+    return min(score, 5) if r.get("melting") is True else score
+
+
+async def _qc_clip(start: Path, clip: Path, work: Path) -> int:
+    """Сравнивает 5 кадров клипа с исходным кадром: поплыло ли лицо, тело, фон. Возвращает 0–10."""
+    frames = await montage.sample_frames(clip, work / f"qc_{clip.parent.name}_{clip.stem}", n=5)
+    await _comfy.free()
+    imgs = [_open_image(start)] + [_open_image(f) for f in frames]
+    prompt = ("Image 1 is the approved start frame of a video shot. Images 2-6 are later frames of that shot in order. "
+              "Compare them with image 1. Answer ONLY JSON {\"melting\": bool, \"defects\": [..], \"score\": 0-10}. "
+              "melting=true if the face, hands or body deform, merge or smear, limbs appear or vanish, or the character "
+              "becomes someone else. Motion blur, camera movement and a changed pose are NOT defects. "
+              "score: 10 = clean and consistent, 7 = tiny flaws, 4 = clearly visible deformation, 0 = broken.")
+    same_prompt = ("Two images. Image 1: the start of a shot. Image 2: the end of the same shot. Compare the MAIN character: "
+                   "species, face, hair or fur, clothes and their colors. Pose, expression and camera may differ. "
+                   "Answer ONLY JSON {\"first\": \"short description\", \"second\": \"short description\", \"same\": bool}.")
+    try:
+        score = clip_score(await asyncio.to_thread(llm.chat_json, prompt, images=imgs, temperature=0.0,
+                                                   max_new_tokens=300))
+        # Подмену героя общий вопрос не замечает — спрашиваем отдельно по двум кадрам
+        pair = await asyncio.to_thread(llm.chat_json, same_prompt, images=[imgs[0], imgs[-1]], temperature=0.0,
+                                       max_new_tokens=200)
+        if isinstance(pair, dict) and pair.get("same") is False:
+            score = min(score, 3)
+        return score
     except Exception as e:  # noqa: BLE001
         log.warning("QC клипа не удался: %s", e)
-        return True
+        return 10
 
 
 async def step_render(p: dict[str, Any], progress: Progress) -> dict[str, Any]:
@@ -201,7 +284,6 @@ async def step_render(p: dict[str, Any], progress: Progress) -> dict[str, Any]:
     out = WORK / uuid.uuid4().hex
     scenes = sorted(p["scenes"], key=lambda s: int(s["index"]))
     regen = set(p.get("regen") or [int(s["index"]) for s in scenes])
-    hero = b64_to_file(p["hero_png"], out / "hero.png") if p.get("hero_png") else None
     files: dict[str, Path] = {}
     clips: dict[int, Path] = {}
     todo = [s for s in scenes if int(s["index"]) in regen]
@@ -209,15 +291,20 @@ async def step_render(p: dict[str, Any], progress: Progress) -> dict[str, Any]:
         idx = int(sc["index"])
         frame = b64_to_file(sc["frame_png"], out / f"frame_{idx:02d}.png")
         name = await _comfy.upload_image(frame)
-        motion = f"{sc['visual']} {sc['motion']} Art style: {p['style']}. Smooth natural motion, stable consistent character."
+        motion = (f"{sc['motion']} {sc['visual']} Art style: {p['style']}. Slow, subtle, natural motion. The face, body "
+                  "proportions, clothes and background stay stable and identical to the first frame. Steady camera.")
         if sc.get("feedback"):
             motion += f" Important: {sc['feedback']}"
-        clip = None
+        clip, best = None, -1
         for attempt in range(1 + (1 if QC_ENABLED else 0)):
             progress(f"видео сцены {k + 1} из {len(todo)}" + (", повтор" if attempt else ""))
             llm.unload()
-            clip = (await _comfy.run(comfy.wf_image_to_video(motion, name, comfy.seed()), out / f"c{idx}", timeout=3600))[0]
-            if not QC_ENABLED or await _qc_clip(hero, clip, out):
+            got = (await _comfy.run(comfy.wf_image_to_video(motion, name, comfy.seed()), out / f"c{idx}_{attempt}",
+                                    timeout=3600))[0]
+            score = await _qc_clip(frame, got, out) if QC_ENABLED else 10
+            if score > best:  # из двух попыток берём лучшую, а не последнюю
+                clip, best = got, score
+            if score >= QC_CLIP_PASS:
                 break
         clips[idx] = clip  # type: ignore[assignment]
         files[f"clip_{idx:02d}.mp4"] = clip  # type: ignore[assignment]
@@ -230,9 +317,10 @@ async def step_render(p: dict[str, Any], progress: Progress) -> dict[str, Any]:
     llm.unload()
     progress("озвучка и монтаж")
     parts, voices = [], {}
+    spoken = await tts.voice_all(scenes, p.get("gender", "male"), out)
     for sc in scenes:
         idx = int(sc["index"])
-        audio, words, fresh = await tts.scene_voice(sc, p.get("gender", "male"), out)
+        audio, words, fresh = spoken[idx]
         if fresh:
             files[f"voice_{idx:02d}.mp3"] = audio
         voices[str(idx)] = [[w.text, round(w.start, 3), round(w.end, 3)] for w in words]

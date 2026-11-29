@@ -85,7 +85,7 @@ def approx_words(text: str, total: float) -> list[Word]:
 
 # ---------------------------------------------------------------- ElevenLabs
 ELEVEN_KEY = os.environ.get("ELEVENLABS_API_KEY", "")
-ELEVEN_MODEL = os.environ.get("ELEVENLABS_MODEL", "eleven_flash_v2_5")
+ELEVEN_MODEL = os.environ.get("ELEVENLABS_MODEL", "eleven_multilingual_v2")
 ELEVEN_VOICES = {
     "male": os.environ.get("ELEVENLABS_VOICE_MALE", "0BcDz9UPwL3MpsnTeUlO"),
     "female": os.environ.get("ELEVENLABS_VOICE_FEMALE", "ymDCYd8puC7gYjxIamPt"),
@@ -115,15 +115,22 @@ def words_from_alignment(alignment: dict) -> list[Word]:
     return words
 
 
-async def _eleven(text: str, gender: str, out_path: Path) -> list[Word]:
+async def _eleven(text: str, gender: str, out_path: Path, before: str = "", after: str = "") -> list[Word]:
     import base64
 
     import aiohttp
 
-    body = {"text": text, "model_id": ELEVEN_MODEL, "language_code": "ru",
+    body: dict = {"text": text, "model_id": ELEVEN_MODEL,
             "voice_settings": {"stability": 0.45, "similarity_boost": 0.8, "style": 0.2, "speed": 1.05}}
+    if "v2_5" in ELEVEN_MODEL:
+        body["language_code"] = "ru"  # multilingual_v2 определяет язык сама
+    # Соседние фразы: интонация переделанной сцены продолжает рассказ
+    if before:
+        body["previous_text"] = before
+    if after:
+        body["next_text"] = after
     url = ELEVEN_URL.format(voice=ELEVEN_VOICES.get(gender, ELEVEN_VOICES["male"]))
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as s:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as s:
         async with s.post(url, json=body, headers={"xi-api-key": ELEVEN_KEY}, proxy=PROXY) as r:
             data = await r.json(content_type=None)
             if r.status != 200:
@@ -178,3 +185,65 @@ async def scene_voice(sc: dict, gender: str, out_dir: Path) -> tuple[Path, list[
         return audio, [Word(t, float(a), float(b)) for t, a, b in sc["voice_words"]], False
     words = await synthesize(sc["narration"], gender, audio)
     return audio, words, True
+
+
+def split_words(words: list[Word], texts: list[str], total: float) -> list[tuple[float, float, list[Word]]]:
+    """Делит озвучку целого рассказа на сцены: (начало, конец, слова с таймингом от начала сцены).
+
+    Разрез — посередине паузы между сценами, чтобы не съесть звук. Слова должны совпасть с текстом по числу.
+    """
+    counts = [len(t.split()) for t in texts]
+    if sum(counts) != len(words) or not all(counts):
+        raise ValueError(f"слов в озвучке {len(words)}, в тексте {sum(counts)}")
+    cuts, pos = [0.0], 0
+    for c in counts[:-1]:
+        pos += c
+        cuts.append((words[pos - 1].end + words[pos].start) / 2)
+    cuts.append(total)
+    out, pos = [], 0
+    for i, c in enumerate(counts):
+        a, b = cuts[i], cuts[i + 1]
+        out.append((a, b, [Word(w.text, w.start - a, w.end - a) for w in words[pos:pos + c]]))
+        pos += c
+    return out
+
+
+async def voice_all(scenes: list[dict], gender: str, out_dir: Path) -> dict[int, tuple[Path, list[Word], bool]]:
+    """Озвучка всех сцен. Новый ролик в ElevenLabs читается одним куском (живая интонация без швов) и режется
+    по сценам; готовые сцены берутся из прошлого рендера. Любой сбой — озвучка по сценам, как раньше."""
+    import logging
+
+    log = logging.getLogger(__name__)
+    eleven = os.environ.get("TTS_PROVIDER", "edge") == "elevenlabs" and bool(ELEVEN_KEY)
+    ready = {int(s["index"]) for s in scenes if s.get("voice_mp3") and s.get("voice_words")}
+    texts = [" ".join(s["narration"].split()) for s in scenes]
+    if eleven and not ready and len(scenes) > 1:
+        try:
+            import montage
+
+            whole = out_dir / "voice_whole.mp3"
+            words = await _eleven("\n\n".join(texts), gender, whole)
+            parts = split_words(words, texts, await montage.duration(whole))
+            res = {}
+            for s, (a, b, ws) in zip(scenes, parts):
+                f = out_dir / f"voice_{int(s['index']):02d}.mp3"
+                await montage.run("ffmpeg", "-y", "-loglevel", "error", "-i", str(whole), "-ss", f"{a:.3f}",
+                                  "-to", f"{b:.3f}", "-c:a", "libmp3lame", "-b:a", "192k", str(f))
+                res[int(s["index"])] = (f, ws, True)
+            return res
+        except Exception as e:  # noqa: BLE001
+            log.warning("Озвучка целиком не удалась, озвучиваю по сценам: %s", e)
+    res = {}
+    for i, s in enumerate(scenes):
+        idx = int(s["index"])
+        if eleven and idx not in ready:
+            f = out_dir / f"voice_{idx:02d}.mp3"
+            try:
+                ws = await _eleven(texts[i], gender, f, before=texts[i - 1] if i else "",
+                                   after=texts[i + 1] if i + 1 < len(texts) else "")
+                res[idx] = (f, ws, True)
+                continue
+            except Exception as e:  # noqa: BLE001 — ниже запасные голоса
+                log.warning("ElevenLabs не сработал на сцене %s: %s", idx, e)
+        res[idx] = await scene_voice(s, gender, out_dir)
+    return res

@@ -24,12 +24,16 @@ fi
 python -c "import torch,sys; v=tuple(int(x) for x in torch.__version__.split('+')[0].split('.')[:2]); sys.exit(0 if v>=(2,8) else 1)"   || pip install -q --upgrade torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
 [ "${SKIP_STUDIO:-0}" = "1" ] || pip install -q -r "$COMFY_DIR/requirements.txt"
 pip install -q -r "$HERE/requirements.txt"
+# Brotli 1.1 из образа несовместим с httpx2 в huggingface_hub 2.x («process() takes no keyword arguments»)
+pip install -q -U "brotli>=1.2"
 
 echo "== модели Студии (первый раз долго: ~90 ГБ)"
 [ "${SKIP_STUDIO:-0}" = "1" ] || python "$HERE/download_models.py"
 
 echo "== Клипы (Clipmaker): Ollama, Deno для yt-dlp, зависимости"
 export CLIPMAKER_DIR=$HERE/clipmaker
+# Ускорение нарезки: 4 запроса к LLM сразу, 2 клипа собираются одновременно (пакетный Whisper выключен: он режет речь кусками по 30 с)
+export CS2CLIPS_LLM_PARALLEL=4 CS2CLIPS_CLIP_PARALLEL=2
 if [ -d "$CLIPMAKER_DIR/cs2clips" ] && [ "${SKIP_CLIPS:-0}" != "1" ]; then
   command -v zstd >/dev/null || (apt-get install -y -qq zstd >/dev/null || true)
   command -v ollama >/dev/null || curl -fsSL https://ollama.com/install.sh | sh
@@ -38,7 +42,7 @@ if [ -d "$CLIPMAKER_DIR/cs2clips" ] && [ "${SKIP_CLIPS:-0}" != "1" ]; then
   pip install -q -r "$CLIPMAKER_DIR/requirements.txt"
   CLIPS_LLM=$(python -c "import yaml;print(yaml.safe_load(open('$CLIPMAKER_DIR/config.server.yaml'))['llm']['model'])")
   if ! curl -sf http://127.0.0.1:11435/api/tags >/dev/null; then
-    OLLAMA_HOST=127.0.0.1:11435 OLLAMA_MODELS=$CLIPMAKER_DIR/models/ollama OLLAMA_KEEP_ALIVE=30s       nohup ollama serve > "$WS/ollama.log" 2>&1 &
+    OLLAMA_HOST=127.0.0.1:11435 OLLAMA_MODELS=$CLIPMAKER_DIR/models/ollama OLLAMA_KEEP_ALIVE=30s OLLAMA_NUM_PARALLEL=4 nohup ollama serve > "$WS/ollama.log" 2>&1 &
     for i in $(seq 1 60); do curl -sf http://127.0.0.1:11435/api/tags >/dev/null && break; sleep 1; done
   fi
   OLLAMA_HOST=127.0.0.1:11435 ollama pull "$CLIPS_LLM"

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import audio as audio_mod
@@ -42,6 +45,7 @@ from .util import (
 # Небольшой запас при скачивании фрагмента: рез по ключевому кадру может уйти
 # на доли секунды. В рендере этот запас срезается, и время 0 клипа = cand.start.
 MARGIN = 0.35
+_MUSIC_LOCK = threading.Lock()
 VOICE_DELAY = 0.25
 
 
@@ -137,13 +141,25 @@ def _recurring(
         c.index: ngrams(_inside(transcripts.get(c.index, []), c.start, c.end))
         for c in candidates
     }
+
+    def _outside_grams(c: Candidate, lo: float, hi: float) -> set[str]:
+        segs = _inside(transcripts.get(c.index, []), c.start, c.end)
+        return ngrams([x for x in segs if x.end <= lo or x.start >= hi])
+
     flagged: set[int] = set()
     for i, a in enumerate(candidates):
         for b in candidates[i + 1 :]:
             if abs(a.start - b.start) < min_distance:
                 continue
-            common = grams[a.index] & grams[b.index]
-            if len(common) >= 2:
+            lo, hi = max(a.start, b.start), min(a.end, b.end)
+            if lo < hi:
+                # Окна перекрываются: общий кусок — та же самая речь, а не повтор.
+                common = _outside_grams(a, lo, hi) & _outside_grams(b, lo, hi)
+            else:
+                common = grams[a.index] & grams[b.index]
+            # 4 общих четвёрки слов = повтор фразы из 7+ слов. Две четвёрки давало любое расхожее
+            # «ребят я не знаю я» — из-за него терялись хорошие моменты.
+            if len(common) >= 4:
                 flagged.update((a.index, b.index))
     return flagged
 
@@ -336,13 +352,22 @@ def process_stream(
     llm_mod.ensure_server(cfg)
 
     bounds_sources: dict[int, str] = {}
-    for cand in candidates:
+
+    def _bounds(cand: Candidate) -> None:
         new_start, new_end, source = choose_bounds(
             cfg, cand, transcripts.get(cand.index, []), features
         )
         cand.start = new_start
         cand.end = new_end
         bounds_sources[cand.index] = source
+
+    llm_workers = max(1, int(os.environ.get("CS2CLIPS_LLM_PARALLEL", "1")))
+    if llm_workers > 1:
+        with ThreadPoolExecutor(llm_workers) as ex:
+            list(ex.map(_bounds, candidates))
+    else:
+        for cand in candidates:
+            _bounds(cand)
 
     candidates = [
         c for c in candidates if not state.used_window(stream.video_id, c.start, c.end)
@@ -399,24 +424,26 @@ def process_stream(
     clip_dir = work / "clips"
     clip_dir.mkdir(exist_ok=True)
 
+    eligible: list[tuple[int, ClipPlan]] = []
     for order, plan in enumerate(plans):
-        if len(made) >= cfg.count_per_stream:
-            break
         if plan.rank < 3.0:
             log(
                 f"момент {plan.candidate.start:.0f}: низкая оценка ({plan.rank:.1f}) — пропуск"
             )
             continue
-        cand = plan.candidate
-        if state.used_window(stream.video_id, cand.start, cand.end):
+        if state.used_window(stream.video_id, plan.candidate.start, plan.candidate.end):
             continue
+        eligible.append((order, plan))
 
+    def _one(item: tuple[int, ClipPlan]) -> tuple[Path | None, Exception | None]:
+        order, plan = item
+        cand = plan.candidate
         log(
-            f"клип {len(made) + 1}: {cand.start:.0f}–{cand.end:.0f} c "
+            f"клип: {cand.start:.0f}–{cand.end:.0f} c "
             f"[{plan.kind}/{plan.mood}] «{plan.hook}»"
         )
         try:
-            path = _build_clip(
+            return _build_clip(
                 cfg,
                 stream,
                 cand,
@@ -427,22 +454,37 @@ def process_stream(
                 clip_dir,
                 used_music,
                 bounds_source=bounds_sources.get(cand.index, "heuristic"),
-            )
-        except Exception as exc:
-            failed += 1
-            warn(f"клип на {cand.start:.0f} c не собрался: {type(exc).__name__}: {exc}")
-            continue
+            ), None
+        except Exception as exc:  # noqa: BLE001
+            return None, exc
 
-        made.append(path)
-        state.add_clip(
-            stream.video_id,
-            stream.channel,
-            plan.title,
-            cand.start,
-            cand.end,
-            plan.rank,
-            str(path),
-        )
+    # Несколько клипов собираются одновременно: пока один рендерится на CPU,
+    # следующий уже скачивается. Порядок по оценке сохраняется.
+    clip_workers = max(1, int(os.environ.get("CS2CLIPS_CLIP_PARALLEL", "1")))
+    while eligible and len(made) < cfg.count_per_stream:
+        need = cfg.count_per_stream - len(made)
+        batch, eligible = eligible[:need], eligible[need:]
+        if clip_workers > 1 and len(batch) > 1:
+            with ThreadPoolExecutor(min(clip_workers, len(batch))) as ex:
+                results = list(ex.map(_one, batch))
+        else:
+            results = [_one(item) for item in batch]
+        for (_, plan), (path, exc) in zip(batch, results):
+            cand = plan.candidate
+            if path is None:
+                failed += 1
+                warn(f"клип на {cand.start:.0f} c не собрался: {type(exc).__name__}: {exc}")
+                continue
+            made.append(path)
+            state.add_clip(
+                stream.video_id,
+                stream.channel,
+                plan.title,
+                cand.start,
+                cand.end,
+                plan.rank,
+                str(path),
+            )
 
     cleanup_dir(clip_dir)
     # Если все клипы упали на скачивании/рендере — это сбой, а не «пустой стрим»:
@@ -585,9 +627,10 @@ def _build_clip(
         mode=lay.mode,
     )
 
-    track = music_mod.pick(cfg, plan.mood, used_music)
-    if track:
-        used_music.add(str(track))
+    with _MUSIC_LOCK:  # клипы собираются параллельно — трек не должен повториться
+        track = music_mod.pick(cfg, plan.mood, used_music)
+        if track:
+            used_music.add(str(track))
 
     peaks = [p for p in _peak_offsets(features, cand) if p < duration - 1.0]
 

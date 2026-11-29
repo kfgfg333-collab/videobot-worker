@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 import cv2
 import numpy as np
+
+cv2.setNumThreads(min(8, os.cpu_count() or 8))  # см. __init__.py: сотни потоков на больших серверах
 
 from .util import ROOT, log, warn
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from dataclasses import dataclass, field
@@ -194,6 +195,8 @@ def _ask(
         "system": system or SYSTEM,
         "prompt": prompt,
         "stream": False,
+        # Модели с режимом размышления (Gemma 4, Qwen 3.8) без этого тратят весь ответ на рассуждения
+        **({"think": False} if cfg.llm_model.startswith(("gemma4", "qwen3.8", "qwen3.6")) else {}),
         "format": schema or SCHEMA,
         "keep_alive": "2m",
         "options": {
@@ -386,7 +389,7 @@ def plan_clips(
 
     if available(cfg):
         log(f"LLM оценивает {len(candidates)} фрагментов по одному…")
-        for idx, plan in enumerate(plans):
+        def _one(idx: int, plan: ClipPlan) -> None:
             cand = plan.candidate
             cand_segs = transcripts.get(cand.index, [])
             prompt_speech = (
@@ -404,12 +407,12 @@ def plan_clips(
             data = _ask(cfg, prompt)
             if not data:
                 warn(f"фрагмент {idx}: LLM не ответила, останутся шаблоны")
-                continue
+                return
             if data.get("keep") is False:
                 plan.rank = -5.0
                 plan.reason = _clean_text(data.get("reason", ""))
                 log(f"  {idx}: LLM отклонила фрагмент ({plan.reason or 'без причины'})")
-                continue
+                return
             try:
                 plan.llm_score = float(data.get("score"))
             except (TypeError, ValueError):
@@ -482,6 +485,17 @@ def plan_clips(
             if isinstance(tags, list):
                 plan.tags = _clean_tags(tags, ch_keys)
             log(f"  {idx}: {plan.rank:.1f} [{plan.kind}] {plan.hook or '(шаблон)'}")
+
+        # Фрагменты независимы: Ollama обслуживает несколько запросов сразу (OLLAMA_NUM_PARALLEL).
+        workers = max(1, int(os.environ.get("CS2CLIPS_LLM_PARALLEL", "1")))
+        if workers > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(workers) as ex:
+                list(ex.map(lambda a: _one(*a), enumerate(plans)))
+        else:
+            for idx, plan in enumerate(plans):
+                _one(idx, plan)
         log("LLM закончила, планы клипов готовы")
     else:
         warn("LLM недоступна — хуки будут шаблонные")

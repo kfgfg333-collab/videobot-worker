@@ -69,6 +69,33 @@ def chat(prompt: str, images: list[Any] | None = None, system: str | None = None
         return proc.batch_decode(trimmed, skip_special_tokens=True)[0].strip()
 
 
+OLLAMA_URL = os.environ.get("SCRIPT_OLLAMA_URL", "http://127.0.0.1:11435")
+SCRIPT_MODEL = os.environ.get("SCRIPT_MODEL", "gemma4:26b-a4b-it-qat")
+
+
+def chat_big(prompt: str, system: str | None = None, max_new_tokens: int = 4096, temperature: float = 0.8) -> str:
+    """Большая текстовая модель (та же, что у Клипов). Сама освобождает видеопамять (keep_alive=0)."""
+    import urllib.request
+
+    body = {"model": SCRIPT_MODEL, "prompt": prompt, "system": system or "", "stream": False, "format": "json", "think": False,
+            "keep_alive": 0, "options": {"temperature": temperature, "top_p": 0.9, "num_ctx": 12288,
+                                         "num_predict": max_new_tokens}}
+    req = urllib.request.Request(f"{OLLAMA_URL}/api/generate", json.dumps(body).encode(),
+                                 {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=300) as r:
+        return json.loads(r.read())["response"]
+
+
+def script_json(prompt: str, system: str, validate, temperature: float) -> Any:
+    """JSON от большой модели; если Ollama недоступна или не справилась — от Qwen3-VL."""
+    unload()
+    try:
+        return chat_json(prompt, system=system, validate=validate, temperature=temperature, chat_fn=chat_big)
+    except Exception as e:  # noqa: BLE001 — сценарий важнее модели
+        log.warning("Большая модель не справилась (%s), беру %s", e, LLM_MODEL)
+        return chat_json(prompt, system=system, validate=validate, temperature=temperature)
+
+
 def extract_json(text: str) -> Any:
     """Достаёт JSON из ответа модели (с ```json``` или без)."""
     m = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
@@ -82,12 +109,12 @@ def extract_json(text: str) -> Any:
 
 
 def chat_json(prompt: str, images: list[Any] | None = None, system: str | None = None,
-              validate=None, attempts: int = 3, **kw) -> Any:
+              validate=None, attempts: int = 3, chat_fn=None, **kw) -> Any:
     """chat + разбор JSON + своя проверка; при ошибке переспрашивает, показывая модели ошибку."""
     last_err = ""
     p = prompt
     for _ in range(attempts):
-        raw = chat(p, images=images, system=system, **kw)
+        raw = chat_fn(p, system=system, **kw) if chat_fn else chat(p, images=images, system=system, **kw)
         try:
             data = extract_json(raw)
             if validate:

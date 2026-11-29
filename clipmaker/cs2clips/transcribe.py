@@ -101,7 +101,9 @@ def load_model(cfg: Config):
                 device=device,
                 compute_type=compute,
                 download_root=str(cfg.models / "whisper"),
-                cpu_threads=max(2, (os.cpu_count() or 4) - 1),
+                # Больше 8 потоков только мешает: на сервере со 128 ядрами 127 потоков
+                # замедляли распознавание в 4.7 раза (замер 28.11.2026).
+                cpu_threads=max(2, min(8, (os.cpu_count() or 4) - 1)),
             )
             _warmup(model)
             _MODEL = model
@@ -160,6 +162,34 @@ def _is_hallucination(text: str, prompt_words: set[str]) -> bool:
     return False
 
 
+_BATCHED = None
+
+
+def _transcribe_call(model, cfg: Config):
+    """Пакетный режим faster-whisper (CS2CLIPS_WHISPER_BATCH=16) — быстрее, но ВЫКЛЮЧЕН
+    по умолчанию: он отдаёт куски по ~30 с вместо фраз, и фильтр мусора выкидывает
+    кусок целиком. Без переделки фильтров на уровень фраз не включать."""
+    global _BATCHED
+    batch = int(os.environ.get("CS2CLIPS_WHISPER_BATCH", "0"))
+    if batch <= 1 or getattr(model.model, "device", "cpu") != "cuda":
+        return model.transcribe
+    try:
+        import inspect
+
+        from faster_whisper import BatchedInferencePipeline
+    except ImportError:
+        return model.transcribe
+    if _BATCHED is None or _BATCHED.model is not model:
+        _BATCHED = BatchedInferencePipeline(model=model)
+    allowed = set(inspect.signature(_BATCHED.transcribe).parameters)
+
+    def call(audio, **kw):
+        kw = {k: v for k, v in kw.items() if k in allowed}
+        return _BATCHED.transcribe(audio, batch_size=batch, **kw)
+
+    return call
+
+
 def transcribe_window(
     cfg: Config, wav_path: Path, offset: float = 0.0
 ) -> list[Segment]:
@@ -174,7 +204,7 @@ def transcribe_window(
         "сленг",
     }
     language = None if cfg.language == "auto" else cfg.language
-    segments, info = model.transcribe(
+    segments, info = _transcribe_call(model, cfg)(
         str(wav_path),
         language=language,
         task="transcribe",
@@ -234,9 +264,10 @@ def transcribe_window(
 
 def unload_model() -> None:
     """Освобождает видеопамять перед LLM: на 4 ГБ обе модели сразу не помещаются."""
-    global _MODEL, _MODEL_KEY
+    global _MODEL, _MODEL_KEY, _BATCHED
     if _MODEL is None:
         return
+    _BATCHED = None
     _MODEL = None
     _MODEL_KEY = None
     import gc

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -95,7 +96,12 @@ def _get_session(model_path: Path | None = None):
         raise FileNotFoundError(f"не найдена модель спикеров: {path}")
     import onnxruntime as ort
 
-    sess = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    # На серверах с 64-128 ядрами onnxruntime по умолчанию берёт поток на ядро:
+    # маленькая модель тонет в синхронизации потоков (в разы медленнее, чем на 8).
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = max(1, min(8, os.cpu_count() or 4))
+    opts.inter_op_num_threads = 1
+    sess = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
     _SESSION = sess
     _SESSION_PATH = path
     return sess
@@ -218,25 +224,33 @@ def _agglomerative_cosine(embs: np.ndarray, threshold: float) -> list[int]:
     sums = embs.astype(np.float64).copy()
     cents = sums / np.maximum(np.linalg.norm(sums, axis=1, keepdims=True), 1e-12)
     members: dict[int, list[int]] = {i: [i] for i in range(n)}
-    active = list(range(n))
+    alive = np.ones(n, dtype=bool)
 
-    while len(active) > 1:
-        sub = cents[active]
-        sim = sub @ sub.T
-        np.fill_diagonal(sim, -2.0)
+    # Матрица близости считается один раз; после слияния обновляется только строка
+    # и столбец нового кластера (раньше — вся матрица на каждом шаге: минуты на 1000+ фраз).
+    # Мёртвые кластеры = -inf, поэтому порядок слияний тот же, что у полного пересчёта.
+    sim = cents @ cents.T
+    np.fill_diagonal(sim, -np.inf)
+    for _ in range(n - 1):
         flat = int(np.argmax(sim))
-        ia, ib = divmod(flat, len(active))
-        best_sim = float(sim[ia, ib])
+        a, b = divmod(flat, n)
+        best_sim = float(sim[a, b])
         if best_sim < threshold:
             break
-        a, b = active[ia], active[ib]
         if a > b:
             a, b = b, a
         sums[a] = sums[a] + sums[b]
         cents[a] = sums[a] / max(float(np.linalg.norm(sums[a])), 1e-12)
         members[a].extend(members[b])
         del members[b]
-        active.remove(b)
+        alive[b] = False
+        sim[b, :] = -np.inf
+        sim[:, b] = -np.inf
+        row = cents @ cents[a]
+        row[~alive] = -np.inf
+        row[a] = -np.inf
+        sim[a, :] = row
+        sim[:, a] = row
 
     labels = [0] * n
     for cid, key in enumerate(sorted(members)):
@@ -494,6 +508,31 @@ def _resolve_streamer_by_lip(
             base.mkdir(parents=True, exist_ok=True)
             tmp_dir = Path(tempfile.mkdtemp(prefix="lip_", dir=str(base)))
 
+        # Куски видео для проверки рта качаем одновременно (раньше — по очереди, ~1 мин каждый).
+        jobs: dict[int, tuple[float, float]] = {}
+        for cand_idx in picked:
+            offset, orig_segs = win_by_cand[cand_idx]
+            chunks = split_map.get(cand_idx) or orig_segs
+            if chunks and not (video_paths and cand_idx in video_paths) and stream_url and tmp_dir:
+                lo = min([offset, *(s.start for s in chunks)])
+                jobs[cand_idx] = (lo, max(lo + 5.0, *(s.end for s in chunks)))
+        downloaded: dict[int, Path | None] = {}
+        if jobs:
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _dl(item: tuple[int, tuple[float, float]]) -> tuple[int, Path | None]:
+                idx, (lo, hi) = item
+                try:
+                    return idx, download_section(
+                        stream_url, lo, hi, tmp_dir / f"c_{idx:02d}", max_height=360, video_only=True
+                    )
+                except Exception as exc:  # noqa: BLE001 — без этого окна просто меньше данных
+                    warn(f"кусок видео для проверки рта не скачался ({type(exc).__name__}: {exc})")
+                    return idx, None
+
+            with ThreadPoolExecutor(len(jobs)) as ex:
+                downloaded = dict(ex.map(_dl, jobs.items()))
+
         for cand_idx in picked:
             offset, orig_segs = win_by_cand[cand_idx]
             chunks = split_map.get(cand_idx) or orig_segs
@@ -502,18 +541,9 @@ def _resolve_streamer_by_lip(
             vpath: Path | None = None
             if video_paths and cand_idx in video_paths:
                 vpath = video_paths[cand_idx]
-            elif stream_url and tmp_dir is not None:
-                lo = min([offset, *(s.start for s in chunks)])
-                hi = max(lo + 5.0, *(s.end for s in chunks))
-                vpath = download_section(
-                    stream_url,
-                    lo,
-                    hi,
-                    tmp_dir / f"c_{cand_idx:02d}",
-                    max_height=360,
-                    video_only=True,
-                )
-                offset = lo
+            elif cand_idx in jobs:
+                vpath = downloaded.get(cand_idx)
+                offset = jobs[cand_idx][0]
             if vpath is None or not vpath.exists():
                 continue
 
