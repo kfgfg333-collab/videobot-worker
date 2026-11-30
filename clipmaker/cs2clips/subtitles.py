@@ -69,7 +69,7 @@ def _group_words(
     current: list[Word] = []
     for word in words:
         text = _clean(word.text)
-        if not text:
+        if not any(ch.isalnum() for ch in text):  # тире и многоточие отдельным «словом» не показываем
             continue
         if not current:
             current = [word]

@@ -82,6 +82,7 @@ def build(
     loud=None,
     drops: list[tuple[float, float]] | None = None,
     speed: float = 1.0,
+    scene_cuts: list[float] | None = None,
 ) -> TimeMap:
     """words — слова клипа (время от начала клипа); loud(a, b) -> True, если в паузе громко;
     drops — куски, которые попросил убрать клиент."""
@@ -110,6 +111,10 @@ def build(
                 pieces = left
                 break
     pieces = _subtract(pieces, drops or [])
+    # Обрывок прошлого плана в пару кадров на стыке — заметный рывок: доводим рез до самой склейки
+    for c in scene_cuts or []:
+        pieces = [(c if 0 < c - a <= 0.15 and a > 0 else a, c if 0 < b - c <= 0.2 and b < duration else b) for a, b in pieces]
+        pieces = [(a, b) for a, b in pieces if b > a]
     snapped = [(_snap(a), _snap(b)) for a, b in pieces]
     merged: list[tuple[float, float]] = []
     for a, b in snapped:

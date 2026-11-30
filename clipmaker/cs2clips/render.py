@@ -26,8 +26,14 @@ class Layout:
     height: int
     mode: LayoutMode = "pad_blur"
 
+    people: bool = False
+
     @property
     def hook_y(self) -> int:
+        if self.people:
+            return int(self.height * 0.555)  # под лицом, над субтитрами
+        if self.mode in ("full", "cover"):
+            return max(150, int(self.height * 0.15))
         if self.mode != "pad_blur":
             # Чуть выше шва: подводка в 3 строки не должна наезжать на субтитры.
             return self.fg_top - 90
@@ -36,6 +42,8 @@ class Layout:
 
     @property
     def subs_y(self) -> int:
+        if self.people:
+            return int(self.height * 0.73)  # на груди: лицо и губы видны
         if self.mode != "pad_blur":
             return min(self.height - 320, self.fg_top + 230)
         # Субтитры — чуть ниже видео, в верхней трети нижней полосы.
@@ -214,6 +222,27 @@ def _split_graph(
     return f"{prefix}{top_chain};{bot_chain};[top][bot]vstack=inputs=2{out_label}"
 
 
+def _steps(shots, value, default: float) -> str:
+    """Ступенчатое выражение по времени: значение своё для каждого плана."""
+    vals = [value(s) for s in shots]
+    expr = f"{vals[-1]:.3f}"
+    for s, v in list(zip(shots, vals))[-2::-1]:
+        expr = f"if(lt(t,{s.end - 0.004:.4f}),{v:.3f},{expr})"
+    return expr
+
+
+def _people_graph(cfg: Config, shots, src_label: str = "[0:v]", out_label: str = "[base]") -> str:
+    """Кадр по плану режиссёра: у каждого плана своё место и крупность (director.py)."""
+    w, h = cfg.width, cfg.height
+    k = lambda s: h / s.height  # noqa: E731 — во сколько раз увеличить
+    # Ширину задаём чётной и считаем положение от неё же: иначе соседние планы плывут на пиксель
+    scale = _steps(shots, k, 1.0)
+    x = _steps(shots, lambda s: max(0.0, s.cx * k(s) - w / 2), 0.0)
+    y = _steps(shots, lambda s: max(0.0, s.cy * k(s) - h / 2), 0.0)
+    return (f"{src_label}fps={cfg.fps},scale=w='trunc(iw*({scale})/2)*2+2':h='trunc(ih*({scale})/2)*2+2':eval=frame:flags=bicubic,"
+            f"crop={w}:{h}:x='{x}':y='{y}',setsar=1{out_label}")
+
+
 def _cover_graph(
     cfg: Config,
     src_w: int,
@@ -287,8 +316,11 @@ def _video_graph(
     cam: FaceCam | None = None,
     mode: LayoutMode | None = None,
     cam_timeline: list[tuple[float, float, bool]] | None = None,
+    shots=None,
 ) -> str:
     w, h, fps = cfg.width, cfg.height, cfg.fps
+    if shots:
+        return _people_graph(cfg, shots)
     amount = 0.08  # насколько сильный «удар» зума
     mode = mode or _resolve_mode(cfg, cam, cam_timeline)
 
@@ -499,7 +531,7 @@ def _cut_graph(cfg: Config, pieces: list[tuple[float, float]], speed: float) -> 
     """Цепочки, которые вырезают пустоту: [0:v]→[vc] и [0:a]→[ac]. Резы по границам кадров, звук по сэмплам."""
     fps = cfg.fps
     keep = "+".join(f"gte(t,{a - 0.004:.4f})*lt(t,{b - 0.004:.4f})" for a, b in pieces)
-    video = f"[0:v]fps={fps}:start_time=0,select='{keep}',setpts=N/({fps}*{speed:.4f})/TB,fps={fps}[vc]"
+    video = f"[0:v]fps={fps}:start_time=0,select='{keep}',setpts=round(N/({fps}*{speed:.4f})/TB),fps={fps}[vc]"
     n = len(pieces)
     base = "aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo"
     parts = [f"[0:a]{base}" + (f",asplit={n}" if n > 1 else "") + "".join(f"[x{i}]" for i in range(n))]
@@ -678,6 +710,7 @@ def render(
     pieces: list[tuple[float, float]] | None = None,
     speed: float = 1.0,
     mute: list[tuple[float, float]] | None = None,
+    shots=None,
 ) -> Path:
     """Собирает вертикальный клип. Время 0 выхода = trim_start исходника."""
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -717,7 +750,7 @@ def render(
         inputs, v_idx, m_idx = build_inputs(with_voice, with_music)
         pulse = _pulse_expr(cfg, peaks) if zoom_on else None
         graph = _video_graph(
-            cfg, src_w, src_h, pulse, cam=cam, mode=mode, cam_timeline=cam_timeline
+            cfg, src_w, src_h, pulse, cam=cam, mode=mode, cam_timeline=cam_timeline, shots=shots
         )
         if pieces:
             cut_v, cut_a = _cut_graph(cfg, pieces, speed)

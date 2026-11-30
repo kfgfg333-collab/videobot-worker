@@ -225,6 +225,30 @@ def _main_face_cluster(
     return [d for d, _ in kept], [f for _, f in kept]
 
 
+def _looks_overlay(box, frames, face_frames, face, src_w: int, src_h: int) -> bool:
+    """Вебка стримера — окошко у края кадра, вокруг которого картинка живёт сама по себе (игра, видео).
+
+    В интервью лицо тоже бывает небольшим, но фон вокруг него стоит, а при склейке меняется весь кадр.
+    """
+    bx, by, bw, bh = box
+    near_x = min(bx, src_w - bx - bw) <= 0.05 * src_w
+    near_y = min(by, src_h - by - bh) <= 0.06 * src_h
+    if not (near_x and near_y or (near_x or near_y) and bw * bh < 0.10 * src_w * src_h):
+        return False
+    small = [cv2.resize(f, (320, 180), interpolation=cv2.INTER_AREA) for f in face_frames]
+    grays = np.stack([cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in small]).astype(np.float32)
+    motion = grays.std(axis=0)
+    kx, ky = 320 / src_w, 180 / src_h
+    x0, y0, x1, y1 = int(bx * kx), int(by * ky), int((bx + bw) * kx), int((by + bh) * ky)
+    mask = np.zeros_like(motion, dtype=bool)
+    mask[max(0, y0):y1, max(0, x0):x1] = True
+    if mask.all() or not mask.any():
+        return False
+    inside, outside = float(np.median(motion[mask])), float(np.median(motion[~mask]))
+    # Комната за стримером стоит на месте во всех кадрах, а остальной экран меняется
+    return outside > 1.6 * inside + 1.0
+
+
 def detect_facecam(video: Path, samples: int = 12) -> FaceCam | None:
     """Ищет веб-камеру (overlay или fullcam) по кадрам видео."""
     model_path = ROOT / MODEL_REL
@@ -258,6 +282,9 @@ def detect_facecam(video: Path, samples: int = 12) -> FaceCam | None:
         return FaceCam(kind="fullcam", box=box, face=face, src_w=src_w, src_h=src_h)
 
     box = _find_overlay_box(face_frames, face, src_w, src_h)
+    if not _looks_overlay(box, frames, face_frames, face, src_w, src_h):
+        log("лицо есть, но это не вебка в углу (люди в кадре)")
+        return None
     log(f"вебка: overlay {box}")
     return FaceCam(kind="overlay", box=box, face=face, src_w=src_w, src_h=src_h)
 

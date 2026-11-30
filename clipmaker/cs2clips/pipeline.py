@@ -8,6 +8,7 @@ from pathlib import Path
 
 from . import audio as audio_mod
 from . import chat as chat_mod
+from . import director
 from . import facecam
 from . import pace as pace_mod
 from . import spec as spec_mod
@@ -48,7 +49,7 @@ from .util import (
 
 # Небольшой запас при скачивании фрагмента: рез по ключевому кадру может уйти
 # на доли секунды. В рендере этот запас срезается, и время 0 клипа = cand.start.
-MARGIN = 0.35
+MARGIN = 10 / 30  # целое число кадров: иначе склейки уезжают на кадр
 _MUSIC_LOCK = threading.Lock()
 VOICE_DELAY = 0.25
 
@@ -742,7 +743,7 @@ def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str]
     c_start, c_end = float(recipe["start"]), float(recipe["end"])
     start = max(0.0, c_start - MARGIN)
     end = min(stream.duration, c_end + MARGIN)
-    trim = c_start - start  # сколько срезать в начале, чтобы 0 c клипа = начало момента
+    trim = round((c_start - start) * 30) / 30  # сколько срезать в начале, чтобы 0 c клипа = начало момента
 
     wanted = end - start
     # yt-dlp иногда отдаёт фрагмент, где видео оборвалось раньше звука: общая длина
@@ -779,14 +780,33 @@ def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str]
             warn(f"новый кусок не распознан ({type(exc).__name__}: {exc})")
 
     words = _relative_words(segments, c_start, c_start + src_dur)
+    cam = None
+    if cfg.framing in ("auto", "split", "cover"):
+        try:
+            cam = facecam.detect_facecam(segment)
+        except Exception as exc:
+            warn(f"поиск вебки не удался ({type(exc).__name__}: {exc})")
+
+    shots = None
+    scene_cuts: list[float] = []
+    if cfg.framing in ("auto", "cover") and (cam is None or cam.kind == "fullcam") and cfg.width <= cfg.height:
+        try:
+            shots = director.plan(segment, src_w, src_h, words, trim, src_dur, cfg.width / cfg.height)
+            scene_cuts = [c - trim for c in director.find_cuts(segment)] if shots else []
+        except Exception as exc:  # noqa: BLE001 — останется кадр по центру
+            warn(f"кадр по людям не построился ({type(exc).__name__}: {exc})")
+
     drops = [(a - c_start, b - c_start) for a, b in recipe.get("drops") or []]
-    tm = pace_mod.build(words, src_dur, cfg.pace, _alive_fn(cfg, recipe, segment, trim, src_dur), drops, cfg.speed)
+    tm = pace_mod.build(words, src_dur, cfg.pace, _alive_fn(cfg, recipe, segment, trim, src_dur), drops, cfg.speed, scene_cuts)
     duration = tm.duration
     if duration < 5:
         tm = pace_mod.build(words, src_dur, "off", None, None, cfg.speed)
         duration = tm.duration
     if src_dur - duration * cfg.speed > 0.5:
         log(f"вырезано пустоты: {src_dur - duration * cfg.speed:.1f} c, осталось {duration:.1f} c")
+    if shots:
+        shots = [director.Shot(tm.at(s.start), tm.at(s.end), s.cx, s.cy, s.height) for s in shots]
+        shots = [s for s in shots if s.end - s.start > 0.02] or None
     words = tm.words(_fix_words(words, recipe.get("replace") or []))
     mute = [(max(0.0, w.start - 0.04), w.end + 0.04) for w in words if spec_mod.is_bad(w.text)] if cfg.censor else []
 
@@ -801,13 +821,6 @@ def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str]
         hook_dur = max(1.6, VOICE_DELAY + voice_dur + 0.35)
     else:
         hook_dur = min(cfg.hook_seconds, duration * 0.4) if cfg.hook_enabled else 0.0
-
-    cam = None
-    if cfg.framing in ("auto", "split", "cover"):
-        try:
-            cam = facecam.detect_facecam(segment)
-        except Exception as exc:
-            warn(f"поиск вебки не удался ({type(exc).__name__}: {exc})")
 
     timeline: list[tuple[float, float, bool]] | None = None
     if cfg.framing == "auto" and cam is not None and cam.kind == "overlay":
@@ -826,6 +839,7 @@ def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str]
         cam_share = 1.0
 
     lay = layout(cfg, src_w, src_h, cam, cam_timeline=timeline)
+    lay.people = bool(shots)
     ass_path = subtitles.build(
         cfg,
         workdir / "subs.ass",
@@ -877,6 +891,7 @@ def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str]
         pieces=tm.pieces,
         speed=tm.speed,
         mute=mute,
+        shots=shots,
     )
     recipe = {**recipe, "segments": [[round(x.start, 2), round(x.end, 2), x.speaker, x.text,
                                       [[round(w.start, 2), round(w.end, 2), w.text] for w in x.words]] for x in segments],
@@ -887,7 +902,7 @@ def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str]
         "source_title": stream.title,
         "source_url": stream.url,
         "platform": stream.platform,
-        "layout": lay.mode,
+        "layout": "people" if shots else lay.mode,
         "cam_share": round(cam_share, 3),
         "bounds_source": recipe.get("bounds_source"),
         "start": round(c_start, 2),
