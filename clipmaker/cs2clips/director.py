@@ -254,4 +254,9 @@ def align(shots: list[Shot], joints: list[float], cuts: list[float]) -> list[Sho
         near = [j for j in joints + cuts if abs(j - t) < 0.25]
         if near:
             a.end = b.start = min(near, key=lambda j: abs(j - t))
-    return [s for s in shots if s.end - s.start > 0.02]
+    out: list[Shot] = []
+    for s in shots:
+        if out and out[-1].end - out[-1].start < 0.4 and all(abs(out[-1].end - c) > 0.02 for c in cuts):
+            s.start = out.pop().start  # план в пару кадров перед переключением — сразу показываем следующего
+        out.append(s)
+    return [s for s in out if s.end - s.start > 0.02]
