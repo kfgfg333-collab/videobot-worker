@@ -255,7 +255,7 @@ def _keys(*groups: dict) -> str:
 RULES = (
     "Верни changes — список {field, value} ТОЛЬКО для того, о чём клиент прямо просит. Ничего не добавляй от себя: "
     "одна просьба — обычно одно поле. Если просьба общая («сделай красиво») — changes пустой.\n"
-    "Примеры: «субтитры жёлтые» → subs_color #FFD400; «выделяй слова красным» → subs_accent #FF3B30; «без музыки» → music false; "
+    "Примеры: «субтитры жёлтые» → subs_color #FFD400; «выделяй слова красным» → subs_accent #FF3B30; «без музыки» → music false; «музыка громкая, мешает, сделай тише» → music_db -34; «музыку погромче» → music_db -18; "
     "«субтитры побольше» → subs_size 1.3; «ускорь немного» → speed 1.15; «без вебки, на весь экран» → framing full; "
     "«чёрно-белое» → saturation 0; «квадрат» → aspect 1:1; «по одному слову» → subs_words 1; «запикай мат» → censor true; "
     "«с 10 минуты» → range_from 00:10:00; «до 40 секунд» → max_len 40; «убери заголовок» → hook_on false; "
@@ -284,6 +284,30 @@ def _cant(data: dict) -> str:
     return "" if text.lower().strip(" .-") in ("", "нет", "none", "null", "-") else text[:300]
 
 
+def plain_numbers(text: str) -> dict[str, Any]:
+    """Количество и длина, написанные цифрами: их модель иногда теряет среди других просьб."""
+    low, out = text.lower().replace(",", "."), {}
+    if m := re.search(r"(\d{1,2})\s*(?:штук\w*|шт\.?)?\s*(?:клип|видео|ролик|момент|shorts|шортс)", low):
+        out["count"] = max(1, min(10, int(m.group(1))))
+    elif m := re.search(r"(один|два|две|три|четыре|пять)\s+(?:клип|ролик|момент)", low):
+        out["count"] = {"один": 1, "два": 2, "две": 2, "три": 3, "четыре": 4, "пять": 5}[m.group(1)]
+
+    def sec(n: str, unit: str) -> float:
+        return float(n) * (60 if unit.startswith("м") else 1)
+    unit = r"\s*(сек\w*|с|мин\w*|м)"
+    if m := re.search(r"(?:до|не длиннее|не больше|максимум|макс\.?)\s*(\d+(?:\.\d+)?)" + unit, low):
+        out["max_len"] = max(12.0, min(180.0, sec(*m.groups())))
+    if m := re.search(r"(?:от|не короче|не меньше|минимум|длиннее)\s*(\d+(?:\.\d+)?)" + unit.replace(r"м)", r"м)?"), low):
+        if m.group(2):
+            out["min_len"] = max(8.0, min(150.0, sec(*m.groups())))
+    if m := re.search(r"(?:по|на)\s*(\d+(?:\.\d+)?)" + unit, low):
+        n = sec(*m.groups())
+        if 10 <= n <= 180:
+            out.setdefault("min_len", max(8.0, n * 0.7))
+            out.setdefault("max_len", min(180.0, n * 1.15))
+    return out
+
+
 def parse_wish(cfg: Config, text: str) -> tuple[dict[str, Any], dict[str, Any], str, str]:
     """Пожелание к заказу → (стиль, заказ, чего не умеем, что поняли)."""
     from . import llm
@@ -294,6 +318,9 @@ def parse_wish(cfg: Config, text: str) -> tuple[dict[str, Any], dict[str, Any], 
     if data is None:
         return {}, {}, "не получилось разобрать пожелание, сделал как обычно", ""
     style, wish = clean(data.get("changes"), STYLE), clean(data.get("changes"), WISH)
+    wish = {**wish, **plain_numbers(text)}
+    if style.get("music") is False:
+        style.pop("music_mood", None)
     return style, wish, _cant(data), describe({**wish, **style})
 
 
@@ -306,7 +333,7 @@ def parse_edit(cfg: Config, request: str, recipe: dict[str, Any], phrases: list[
     lines = "\n".join(f"[{i}] {a - start:.1f}–{b - start:.1f} с: {t}" for i, a, b, t in phrases)
     prompt = (f"Поля:\n{_keys(EDIT, STYLE)}\n\n{RULES}\n"
               "«Короче» без числа — target_len примерно на треть меньше текущей длины. «Убери, где он говорит про X» — drop с номерами этих фраз. "
-              "«Исправь слово» — replace. Просит другой заголовок, название или описание без точного текста — придумай сам по фразам клипа "
+              "«Исправь слово» — replace. «Заголовок», «плашка», «текст в начале» — это hook; «название ролика» — title. Просит другой заголовок, название или описание без точного текста — придумай сам по фразам клипа "
               "(заголовок до 60 знаков, без кавычек). Просит «другой момент» — new_moment true.\n\n"
               f"Готовый клип, длина {recipe['end'] - start:.0f} с, в исходном видео начинается с "
               f"{int(start) // 3600}:{int(start) % 3600 // 60:02d}:{int(start) % 60:02d}. Сейчас: {json.dumps(now, ensure_ascii=False)}\n"
@@ -316,6 +343,8 @@ def parse_edit(cfg: Config, request: str, recipe: dict[str, Any], phrases: list[
     if data is None:
         raise RuntimeError("модель не разобрала просьбу")
     style, edit = clean(data.get("changes"), STYLE), clean(data.get("changes"), EDIT)
+    if re.search(r"заголов|плашк|подводк", request.lower()) and "title" in edit and "hook" not in edit:
+        edit["hook"] = edit["title"][:90]
     return {"style": style, "edit": edit, "unsupported": _cant(data),
             "summary": describe({**{k: v for k, v in edit.items() if k not in ("new_moment", "moment_query")}, **style})}
 
