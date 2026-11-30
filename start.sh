@@ -13,8 +13,8 @@ export COMFY_DIR=$WS/ComfyUI WORK_DIR=$WS/work HF_HOME=$WS/hf WORKER_LOG=$WS/wor
 export CLIPMAKER_DIR=$HERE/clipmaker
 # Новая загрузка через Xet в huggingface_hub 2.x падает при параллельных запросах («process() takes no keyword arguments»)
 export HF_HUB_DISABLE_XET=1 HF_HUB_ENABLE_HF_TRANSFER=1
-# Ускорение нарезки: 4 запроса к LLM сразу, 2 клипа собираются одновременно (пакетный Whisper выключен: он режет речь кусками по 30 с)
-export CS2CLIPS_LLM_PARALLEL=4 CS2CLIPS_CLIP_PARALLEL=2
+# Ускорение нарезки: 3 запроса к LLM сразу, 2 клипа собираются одновременно (пакетный Whisper выключен: он режет речь кусками по 30 с)
+export CS2CLIPS_LLM_PARALLEL=3 CS2CLIPS_CLIP_PARALLEL=2
 export PATH="$HOME/.deno/bin:$PATH"
 mkdir -p "$WS" "$WORK_DIR" "$READY_DIR"
 rm -f "$READY_DIR"/*
@@ -31,7 +31,7 @@ echo "== Ollama"
 command -v ollama >/dev/null || curl -fsSL https://ollama.com/install.sh | sh
 export CLIPS_LLM=$(python -c "import yaml;print(yaml.safe_load(open('$CLIPMAKER_DIR/config.server.yaml'))['llm']['model'])")
 if ! curl -sf http://127.0.0.1:11435/api/tags >/dev/null; then
-  OLLAMA_HOST=127.0.0.1:11435 OLLAMA_MODELS=$CLIPMAKER_DIR/models/ollama OLLAMA_KEEP_ALIVE=30s OLLAMA_NUM_PARALLEL=4 nohup ollama serve > "$WS/ollama.log" 2>&1 &
+  OLLAMA_HOST=127.0.0.1:11435 OLLAMA_MODELS=$CLIPMAKER_DIR/models/ollama OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:-30s} OLLAMA_NUM_PARALLEL=3 nohup ollama serve > "$WS/ollama.log" 2>&1 &
   for i in $(seq 1 60); do curl -sf http://127.0.0.1:11435/api/tags >/dev/null && break; sleep 1; done
 fi
 

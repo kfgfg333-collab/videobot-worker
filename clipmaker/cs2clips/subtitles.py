@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from . import spec
 from .config import Config
 from .transcribe import Word
 from .util import ass_color, ass_time
@@ -18,7 +19,7 @@ YCbCr Matrix: TV.709
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Sub,{font},{sub_size},{text},{text},{dark},{dark},-1,0,0,0,100,100,1,0,1,{sub_outline},0,2,{sub_margin},{sub_margin},50,1
 Style: SubOther,{font},{other_size},{other_col},{other_col},{dark},{dark},0,-1,0,0,100,100,1,0,1,{other_outline},0,2,{sub_margin},{sub_margin},50,1
-Style: Hook,{font},{hook_size},{text},{text},{hook_box},{hook_box},-1,0,0,0,100,100,0,0,3,20,0,8,60,60,60,1
+Style: Hook,{font},{hook_size},&H00FFFFFF,&H00FFFFFF,{hook_box},{hook_box},-1,0,0,0,100,100,0,0,3,20,0,8,60,60,60,1
 Style: Mark,{font},40,&H00DDDDDD,&H000000FF,&H00101010,&H80000000,-1,0,0,0,100,100,2,0,1,4,1,2,40,40,20,1
 
 [Events]
@@ -105,7 +106,15 @@ def build(
     full_frame = mode != "pad_blur"
     hook_y = hook_y if hook_y is not None else max(150, height // 7)
     subs_y = subs_y if subs_y is not None else int(height * 0.845)
-    sub_size = 78 if full_frame else cfg.subtitle_size
+    sub_size = int(round((78 if full_frame else cfg.subtitle_size) * cfg.subs_scale))
+    if cfg.subs_pos == "top":
+        subs_y = int(height * 0.14)
+    elif cfg.subs_pos == "middle":
+        subs_y = height // 2
+    elif cfg.subs_pos == "bottom":
+        subs_y = int(height * 0.82)
+    if cfg.subs_pos != "auto" and abs(hook_y - subs_y) < 260:  # плашка и субтитры не должны накладываться
+        hook_y = subs_y + 420 if subs_y < height // 2 else max(160, subs_y - 420)
     sub_outline = 8 if full_frame else 7
     other_size = max(36, int(round(sub_size * 0.85)))
     other_outline = max(4, sub_outline - 1)
@@ -140,7 +149,7 @@ def build(
     if hook_lines:
         cleaned = [_clean(line) for line in hook_lines]
         # Первая строка — цветом акцента, остальные белым (стиль Hook).
-        cleaned[0] = accent_tag + cleaned[0] + white_tag
+        cleaned[0] = accent_tag + cleaned[0] + r"{\c&H00FFFFFF&}"
         text = r"\N".join(cleaned)
         start = 0.05
         end = max(1.2, min(duration - 0.1, hook_dur))
@@ -159,9 +168,11 @@ def build(
         else words
     )
     grouped = (
-        _group_words(sub_words, max_words=3, max_chars=18)
+        _group_words(sub_words, max_words=cfg.subs_words, max_chars=max(10, int(24 / max(1.0, cfg.subs_scale))))
+        if cfg.subs_words
+        else _group_words(sub_words, max_words=3, max_chars=max(10, int(18 / max(1.0, cfg.subs_scale))))
         if full_frame
-        else _group_words(sub_words)
+        else _group_words(sub_words, max_chars=max(10, int(20 / max(1.0, cfg.subs_scale))))
     )
     groups = [[w for w in g if 0.0 <= w.start < duration] for g in grouped]
     groups = [g for g in groups if g]
@@ -175,6 +186,8 @@ def build(
             group_end = min(group_end, groups[gi + 1][0].start)
         group_end = min(group_end, duration)
         rendered = [_display(w.text) for w in group]
+        if cfg.censor:
+            rendered = [spec.mask(r) if spec.is_bad(r) else r for r in rendered]
         if cfg.style_subtitle_upper:
             rendered = [r.upper() for r in rendered]
         if getattr(group[0], "speaker", "streamer") != "streamer":
@@ -217,6 +230,18 @@ def build(
         lines.append(
             f"Dialogue: 0,{ass_time(0.2)},{ass_time(max(1.0, duration - 0.2))},Mark,,0,0,0,,"
             f"{{\\pos({width // 2},{height - 60})\\alpha&H60&}}{mark}"
+        )
+
+    if cfg.watermark_text:
+        lines.append(
+            f"Dialogue: 0,{ass_time(0.2)},{ass_time(max(1.0, duration - 0.2))},Mark,,0,0,0,,"
+            f"{{\\an5\\pos({width // 2},{height - 70})\\alpha&H40&}}{_clean(cfg.watermark_text)}"
+        )
+    if cfg.cta_text:
+        cta = [_clean(x) for x in _wrap(cfg.cta_text, max_chars=20, max_lines=3)]
+        lines.append(
+            f"Dialogue: 3,{ass_time(max(0.0, duration - 3.0))},{ass_time(duration)},Hook,,0,0,0,,"
+            f"{{\\fad(200,0)\\an5\\pos({width // 2},{int(height * 0.3)})}}" + r"\N".join(cta)
         )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)

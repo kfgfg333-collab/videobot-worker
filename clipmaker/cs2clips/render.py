@@ -431,7 +431,8 @@ def _audio_graph(
     else:
         label = "[st]"
 
-    loud = f"loudnorm=I={cfg.loudness_lufs:.1f}:TP=-1.5:LRA=11"
+    target = max(-40.0, min(-8.0, cfg.loudness_lufs + cfg.volume_db))
+    loud = f"loudnorm=I={target:.1f}:TP=-1.5:LRA=11"
     if measured:
         loud += (
             f":measured_I={measured['input_i']}:measured_TP={measured['input_tp']}"
@@ -496,11 +497,55 @@ def music_gain(
     return gain
 
 
+def _cut_graph(cfg: Config, pieces: list[tuple[float, float]], speed: float) -> tuple[str, str]:
+    """Цепочки, которые вырезают пустоту: [0:v]→[vc] и [0:a]→[ac]. Резы по границам кадров, звук по сэмплам."""
+    fps = cfg.fps
+    keep = "+".join(f"gte(t,{a - 0.004:.4f})*lt(t,{b - 0.004:.4f})" for a, b in pieces)
+    video = f"[0:v]fps={fps}:start_time=0,select='{keep}',setpts=N/({fps}*{speed:.4f})/TB[vc]"
+    n = len(pieces)
+    base = "aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo"
+    parts = [f"[0:a]{base}" + (f",asplit={n}" if n > 1 else "") + "".join(f"[x{i}]" for i in range(n))]
+    for i, (a, b) in enumerate(pieces):
+        fade = f",afade=t=in:st=0:d=0.012,afade=t=out:st={max(0.0, b - a - 0.012):.4f}:d=0.012" if n > 1 else ""
+        parts.append(f"[x{i}]atrim={a:.4f}:{b:.4f},asetpts=PTS-STARTPTS{fade}[y{i}]")
+    tempo = f",atempo={speed:.4f}" if abs(speed - 1) > 0.005 else ""
+    parts.append("".join(f"[y{i}]" for i in range(n)) + f"concat=n={n}:v=0:a=1{tempo}[ac]")
+    return video, ";".join(parts)
+
+
+_NVENC: bool | None = None
+
+
+def nvenc() -> bool:
+    """Умеет ли машина кодировать видео видеокартой (проверяем делом, один раз)."""
+    global _NVENC
+    if _NVENC is None:
+        try:
+            proc = run([ffmpeg(), "-v", "error", "-f", "lavfi", "-i", "color=s=256x256:d=0.2", "-c:v", "h264_nvenc",
+                        "-f", "null", "-"], check=False, timeout=30)
+            _NVENC = proc.returncode == 0
+        except Exception:  # noqa: BLE001
+            _NVENC = False
+        log(f"кодирование видеокартой: {'да' if _NVENC else 'нет'}")
+    return _NVENC
+
+
+def _video_codec(cfg: Config, duration: float, gpu: bool) -> list[str]:
+    # Потолок битрейта: готовый клип сразу влезает в 45 МБ Telegram, второй раз пережимать не нужно
+    cap = int(max(1200, min(9000, 44 * 8 * 1024 / max(1.0, duration) * 0.92 - 200)))
+    limit = ["-maxrate", f"{cap}k", "-bufsize", f"{cap}k"]
+    if gpu:
+        return ["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", str(cfg.crf + 2), "-b:v", "0",
+                *limit, "-spatial-aq", "1", "-temporal-aq", "1"]
+    return ["-c:v", "libx264", "-preset", cfg.preset, "-crf", str(cfg.crf), "-level", "4.2", *limit]
+
+
 def _measure_loudness(
     cfg: Config, inputs: list[str], graph: str, cwd: Path, duration: float
 ) -> dict | None:
     """Первый проход loudnorm: узнаём реальную громкость микса."""
-    marker = f"loudnorm=I={cfg.loudness_lufs:.1f}:TP=-1.5:LRA=11"
+    target = max(-40.0, min(-8.0, cfg.loudness_lufs + cfg.volume_db))
+    marker = f"loudnorm=I={target:.1f}:TP=-1.5:LRA=11"
     measure_graph = graph.replace(marker, marker + ":print_format=json", 1)
     cmd = [
         ffmpeg(),
@@ -546,8 +591,11 @@ def _measure_loudness(
 def _encode(
     cfg: Config, inputs: list[str], graph: str, out: Path, duration: float, cwd: Path
 ) -> None:
+    global _NVENC
     tmp = out.with_name(out.stem + ".part.mp4")
-    cmd = [
+    # На сервере (preset fast) кодирует видеокарта, процессор занят фильтрами
+    gpu = cfg.preset != "medium" and nvenc()
+    cmd = lambda on_gpu: [  # noqa: E731
         ffmpeg(),
         "-v",
         "error",
@@ -562,20 +610,13 @@ def _encode(
         "[a]",
         "-t",
         f"{duration:.3f}",
-        "-c:v",
-        "libx264",
-        "-preset",
-        cfg.preset,
-        "-crf",
-        str(cfg.crf),
+        *_video_codec(cfg, duration, on_gpu),
         "-pix_fmt",
         "yuv420p",
         "-r",
         str(cfg.fps),
         "-profile:v",
         "high",
-        "-level",
-        "4.2",
         "-g",
         str(cfg.fps * 2),
         "-bf",
@@ -592,8 +633,30 @@ def _encode(
         "+faststart",
         str(tmp),
     ]
-    run(cmd, cwd=cwd, timeout=int(duration * 15 + 240))
+    try:
+        run(cmd(gpu), cwd=cwd, timeout=int(duration * 15 + 240))
+    except RuntimeError:
+        if not gpu:
+            raise
+        _NVENC = False  # кончились сеансы кодировщика видеокарты — дальше процессором
+        warn("видеокарта не кодирует — перехожу на процессор")
+        run(cmd(False), cwd=cwd, timeout=int(duration * 15 + 240))
     tmp.replace(out)
+
+
+def _prep_audio(cfg: Config, graph: str, pieces, speed: float, mute) -> str:
+    """Звук клипа до сведения: вырезанные паузы, скорость, заглушённые слова, громкость."""
+    head, label = "", "[0:a]"
+    if pieces:
+        head, label = _cut_graph(cfg, pieces, speed)[1] + ";", "[ac]"
+    chain = []
+    if mute:
+        when = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in mute)
+        chain.append(f"volume=0:enable='{when}'")
+    if chain:
+        head += f"{label}{','.join(chain)}[ap];"
+        label = "[ap]"
+    return head + graph.replace("[0:a]", label)
 
 
 def render(
@@ -612,6 +675,9 @@ def render(
     voice_delay: float = 0.25,
     cam: FaceCam | None = None,
     cam_timeline: list[tuple[float, float, bool]] | None = None,
+    pieces: list[tuple[float, float]] | None = None,
+    speed: float = 1.0,
+    mute: list[tuple[float, float]] | None = None,
 ) -> Path:
     """Собирает вертикальный клип. Время 0 выхода = trim_start исходника."""
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -653,12 +719,17 @@ def render(
         graph = _video_graph(
             cfg, src_w, src_h, pulse, cam=cam, mode=mode, cam_timeline=cam_timeline
         )
+        if pieces:
+            cut_v, cut_a = _cut_graph(cfg, pieces, speed)
+            graph = cut_v + ";" + graph.replace("[0:v]", "[vc]")
         post = "[base]"
         if cfg.style_frame and mode == "pad_blur":
             graph += f";[base]{_frame_filter(cfg, src_w, src_h)}[framed]"
             post = "[framed]"
         graph += (
-            f";{post}eq=contrast=1.06:saturation=1.12:gamma=1.02,"
+            f";{post}{'hflip,' if cfg.mirror else ''}"
+            f"eq=contrast={1.06 * cfg.contrast:.3f}:saturation={1.12 * cfg.saturation:.3f}:gamma=1.02"
+            f":brightness={cfg.brightness:.3f},"
             f"unsharp=5:5:0.5:3:3:0.0,ass={ass.name}:fontsdir=fonts,"
             f"fade=t=in:st=0:d=0.15,"
             f"fade=t=out:st={max(0.0, duration - 0.35):.3f}:d=0.35[vid]"
@@ -677,11 +748,12 @@ def render(
         audio = _audio_graph(
             cfg, duration, v_idx, m_idx, voice_delay, vd, music_gain_db=mg
         )
-        measured = _measure_loudness(cfg, inputs, audio, cwd, duration)
+        measured = _measure_loudness(cfg, inputs, _prep_audio(cfg, audio, pieces, speed, mute), cwd, duration)
         if measured:
             audio = _audio_graph(
                 cfg, duration, v_idx, m_idx, voice_delay, vd, measured, music_gain_db=mg
             )
+        audio = _prep_audio(cfg, audio, pieces, speed, mute)
         log(f"рендер ({name}): {out.name}")
         try:
             _encode(cfg, inputs, graph + ";" + audio, out, duration, cwd)

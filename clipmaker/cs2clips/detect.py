@@ -19,6 +19,7 @@ class Candidate:
     audio_score: float
     chat_score: float
     speech: float = 1.0
+    heat: float = 0.0
     index: int = -1
 
     @property
@@ -51,7 +52,8 @@ def _speech_ratio(speech: np.ndarray | None, start: float, end: float) -> float:
 
 
 def find_candidates(cfg: Config, audio: AudioFeatures, chat: ChatFeatures | None,
-                    duration: float, speech: np.ndarray | None = None) -> list[Candidate]:
+                    duration: float, speech: np.ndarray | None = None,
+                    heat: np.ndarray | None = None) -> list[Candidate]:
     window = cfg.window
     hop = cfg.hop
     if duration < window * 1.5:
@@ -68,7 +70,14 @@ def find_candidates(cfg: Config, audio: AudioFeatures, chat: ChatFeatures | None
     else:
         chat_norm = np.zeros_like(audio_norm)
 
-    score = cfg.audio_weight * audio_norm + cfg.chat_weight * chat_norm
+    # Что зрители YouTube пересматривают чаще всего — самый честный сигнал интересного места
+    if heat is not None and heat.size and float(heat.max()) > 0:
+        heat_raw = np.array([float(heat[int(max(0, c - 20)):int(max(1, c + 20))].max(initial=0.0)) for c in centers])
+        heat_norm = _robust_norm(heat_raw)
+    else:
+        heat_norm = np.zeros_like(audio_norm)
+
+    score = cfg.audio_weight * audio_norm + cfg.chat_weight * chat_norm + cfg.heat_weight * heat_norm
 
     # Живая речь: в игре стример/комментаторы говорят, в перерывах — музыка и реклама.
     # Окна почти без речи не берём совсем, мало речи — штрафуем.
@@ -128,6 +137,7 @@ def find_candidates(cfg: Config, audio: AudioFeatures, chat: ChatFeatures | None
             audio_score=round(float(audio_norm[idx]), 3),
             chat_score=round(float(chat_norm[idx]), 3),
             speech=round(float(ratios[idx]), 2),
+            heat=round(float(heat_norm[idx]), 3),
             index=len(candidates),
         ))
 
@@ -136,6 +146,16 @@ def find_candidates(cfg: Config, audio: AudioFeatures, chat: ChatFeatures | None
     for cand in candidates:
         log("  " + cand.describe())
     return candidates
+
+
+def heat_profile(heatmap: list[tuple[float, float, float]], duration: float) -> np.ndarray:
+    """Посекундный интерес зрителей. Начало видео не считаем: его пересматривают все."""
+    arr = np.zeros(int(duration) + 1, dtype=np.float32)
+    for s, e, v in heatmap:
+        if s < max(45.0, duration * 0.015):
+            continue
+        arr[int(s):int(e) + 1] = np.maximum(arr[int(s):int(e) + 1], v)
+    return arr
 
 
 def pick_spread(candidates: list[Candidate], limit: int, min_gap: float) -> list[Candidate]:

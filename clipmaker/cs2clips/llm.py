@@ -203,7 +203,7 @@ def _ask(
             "temperature": temperature,
             "top_p": 0.9,
             "num_predict": num_predict,
-            "num_ctx": 3072,
+            "num_ctx": cfg.llm_ctx,  # одинаковый во всех запросах: смена перезагружает модель
             "num_gpu": 99,
         },
     }
@@ -247,8 +247,8 @@ BOUNDS_PROMPT = """Ниже пронумерованные фразы фрагм
 Главное — реакция и слова стримера («Стример»), реплики из чужого видео («В видео/другой») — это только контекст (можно захватить в завязку, если на них отвечает стример).
 
 Выбери законченный эпизод вокруг пика:
-- start_idx: номер фразы [N] для начала (0 <= start_idx <= {peak_idx}) — завязка до пика, чтобы было понятно, о чём речь;
-- end_idx: номер фразы [N] для конца ({peak_idx} <= end_idx <= {last_idx}) — развязка и реакция после пика, не обрывай на полуслове;
+- start_idx: номер фразы [N] для начала (0 <= start_idx <= {peak_idx}). С этой фразы зритель решает, смотреть ли дальше: начни с самой цепляющей фразы завязки (вопрос, неожиданное заявление, конфликт, начало события), без раскачки, приветствий и «ну короче». При этом должно быть понятно, о чём речь;
+- end_idx: номер фразы [N] для конца ({peak_idx} <= end_idx <= {last_idx}) — сразу после развязки или самой сильной реакции. Не обрывай мысль на полуслове и не тяни хвост, где тема уже сменилась;
 - длительность от начала start_idx до конца end_idx: желательно {prefer_min:.0f}–{prefer_max:.0f} с, обязательно в пределах {min_len:.0f}–{max_len:.0f} с;
 - в start_idx и end_idx пиши именно номера фраз (от 0 до {last_idx}), НЕ секунды.
 
@@ -296,12 +296,12 @@ PROMPT = """Фрагмент стрима или видео длиной {length
 >>>
 Главное — реакция и слова стримера («Стример: …»), реплики из чужого видео или другого человека («В видео/другой: …») — это только контекст, на что он реагирует.
 
-Сигналы: громкость {audio:.2f} из 1, активность чата {chat:.2f} из 1, доля живой речи {voice:.2f} из 1.
-
+Сигналы: громкость {audio:.2f} из 1, активность чата {chat:.2f} из 1, пересматривают зрители {heat:.2f} из 1, доля живой речи {voice:.2f} из 1.
+{wish}
 Заполни поля ответа:
 - keep: false, если ничего не происходит (пустой/спокойный момент, болтовня ни о чём,
   реклама, заставка, музыка, чтение доната); иначе true.
-- score: целое 1..10 — насколько это самостоятельный интересный клип, понятный без контекста.
+- score: целое 1..10, насколько клип досмотрят и перешлют. Считай честно, по пунктам: первые фразы сразу цепляют; есть событие, конфликт, признание, спор или сильная эмоция; есть развязка или панчлайн; понятно без остального видео. 9–10 — все четыре пункта, 7–8 — три, 5–6 — два, 1–4 — обычная болтовня. Большинство фрагментов — это 3–6.
 - type: funny, hype, fail, rage, skill, emotional, story, reaction или general. Ставь
   fail/rage/funny только если это прямо следует из речи, иначе general.
 - mood: tense, hype, funny, epic или chill.
@@ -322,6 +322,58 @@ PROMPT = """Фрагмент стрима или видео длиной {length
 - reason: одно короткое предложение — почему ты так оценил.
 - tags: 3–5 тегов по-русски или латиницей по смыслу, без решётки и без названия канала.
 """
+
+
+def _wish_text(cfg: Config) -> str:
+    out = ""
+    if cfg.focus:
+        out += (f"Клиент просит моменты: «{cfg.focus}». Если во фрагменте этого нет, score не выше 4; "
+                "если есть — суди по остальным пунктам и добавь 1.\n")
+    if cfg.avoid:
+        out += f"Клиент НЕ хочет: «{cfg.avoid}». Если это есть во фрагменте — keep=false.\n"
+    return out
+
+
+def compare(cfg: Config, plans: list[ClipPlan], transcripts: dict[int, list[Segment]]) -> None:
+    """Второй взгляд: модель видит лучшие моменты вместе и расставляет их по силе.
+
+    Оценки по одному слипаются (почти всё 7–8), а сравнение рядом их разводит.
+    """
+    top = [p for p in sorted(plans, key=lambda p: p.rank, reverse=True) if p.rank >= 3.0][:10]
+    if len(top) < 3:
+        return
+    room = max(250, int(cfg.llm_ctx * 2.2 / len(top)) - 160)
+    cards = []
+    for i, p in enumerate(top, 1):
+        text = plain_text(transcripts.get(p.candidate.index, []), limit=8000)
+        if len(text) > room:  # начало и конец важнее середины
+            text = text[: room * 3 // 5] + " … " + text[-(room * 2 // 5):]
+        cards.append(f"{i}. ({p.candidate.length:.0f} с) {p.summary}\nРечь: {text}")
+    wish = _wish_text(cfg)
+    prompt = (
+        "Моменты одного видео. Расставь их от самого сильного к самому слабому для TikTok/Shorts.\n"
+        "Смотри: цепляет ли первая фраза, есть ли событие или сильная эмоция, есть ли развязка, понятно ли без контекста, "
+        "захочется ли переслать. Похожие моменты не ставь рядом наверху: из пары выбери лучший.\n"
+        f"{wish}\n" + "\n\n".join(cards) + f"\n\nВерни JSON {{\"order\": [номера от 1 до {len(top)} по силе]}}."
+    )
+    schema = {
+        "type": "object",
+        "properties": {"order": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": len(top)}}},
+        "required": ["order"],
+    }
+    data = _ask(cfg, prompt, schema=schema, system="Ты главный редактор TikTok-канала. Отвечай строго JSON.",
+                temperature=0.1, num_predict=200)
+    order: list[int] = []
+    for n in (data or {}).get("order") or []:
+        if isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= len(top) and n not in order:
+            order.append(n)
+    if len(order) < len(top) * 0.6:
+        warn("сравнение моментов не удалось — остаются оценки по одному")
+        return
+    for place, n in enumerate(order):
+        bonus = 3.0 * (1 - place / max(1, len(top) - 1))
+        top[n - 1].rank += bonus
+        log(f"  место {place + 1}: {top[n - 1].candidate.start:.0f} c — {top[n - 1].summary[:80]}")
 
 
 def dialogue_text(segments: list[Segment], limit: int = 900) -> str:
@@ -393,16 +445,18 @@ def plan_clips(
             cand = plan.candidate
             cand_segs = transcripts.get(cand.index, [])
             prompt_speech = (
-                dialogue_text(cand_segs, limit=900)
+                dialogue_text(cand_segs, limit=cfg.llm_speech_chars)
                 or "(речи нет — только игра и звук)"
             )
-            raw_speech = plain_text(cand_segs, limit=1200)
+            raw_speech = plain_text(cand_segs, limit=max(1200, cfg.llm_speech_chars))
             prompt = PROMPT.format(
                 length=cand.length,
                 speech=prompt_speech,
                 audio=cand.audio_score,
                 chat=cand.chat_score,
+                heat=max(0.0, cand.heat),
                 voice=cand.speech,
+                wish=_wish_text(cfg),
             )
             data = _ask(cfg, prompt)
             if not data:
@@ -554,6 +608,8 @@ def plan_clips(
             plan.rank = plan.candidate.score * 10
         plan.rank += plan.candidate.score * 2.5
 
+    if any(p.llm_score is not None for p in plans):
+        compare(cfg, plans, transcripts)
     plans.sort(key=lambda p: p.rank, reverse=True)
     selected = plans[:limit]
     for clip_num, plan in enumerate(selected):

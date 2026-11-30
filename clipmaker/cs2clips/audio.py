@@ -138,6 +138,19 @@ def cut_wav(src: Path, start: float, end: float, dest: Path) -> Path:
     return dest
 
 
+def speech_probs(path: Path, start: float, length: float) -> tuple[np.ndarray, float]:
+    """Вероятность речи по Silero VAD мелким шагом: (значения, шаг в секундах)."""
+    from faster_whisper.vad import get_vad_model
+
+    proc = subprocess.run([ffmpeg(), "-v", "error", "-nostdin", "-ss", f"{max(0.0, start):.3f}", "-t", f"{length:.3f}",
+                           "-i", str(path), "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"], capture_output=True, timeout=120)
+    data = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+    data = np.pad(data, (0, (-data.size) % 512))
+    if not data.size:
+        return np.zeros(0, dtype=np.float32), 0.032
+    return np.asarray(get_vad_model()(data)).reshape(-1), 512 / 16000
+
+
 def speech_profile(path: Path, cache: Path | None = None, chunk_sec: int = 300) -> np.ndarray:
     """Доля речи в каждой секунде стрима (0..1) по Silero VAD.
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import sys
@@ -17,11 +18,12 @@ from typing import Any
 
 import montage
 
+log = logging.getLogger("worker")
 CLIPMAKER = Path(os.environ.get("CLIPMAKER_DIR", "/workspace/clipmaker"))
 CONFIG = os.environ.get("CLIPMAKER_CONFIG", "config.server.yaml")
 WORK = Path(os.environ.get("WORK_DIR", "/workspace/work"))
 TG_LIMIT = 45 * 1024 * 1024
-URL_RE = re.compile(r"^https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be|twitch\.tv)/\S+$", re.I)
+URL_RE = re.compile(r"^https?://(?:www\.|m\.|clips\.)?(?:youtube\.com|youtu\.be|twitch\.tv)/\S+$", re.I)
 
 
 async def _tg_version(src: Path, out_dir: Path) -> Path:
@@ -41,48 +43,131 @@ async def _tg_version(src: Path, out_dir: Path) -> Path:
     return dst
 
 
+async def _cli(args: list[str], progress, on_line) -> tuple[int, list[str]]:
+    """Запускает cs2clips и отдаёт строки вывода по мере появления."""
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "cs2clips", "--config", CONFIG, *args, cwd=str(CLIPMAKER), stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT, env={**os.environ, "PYTHONIOENCODING": "utf-8", "CS2CLIPS_UNIQUE": "1"},
+        limit=1 << 22)
+    tail: list[str] = []
+    assert proc.stdout
+    try:
+        async for raw in proc.stdout:
+            line = raw.decode("utf-8", errors="replace").rstrip()
+            tail = (tail + [line])[-40:]
+            stage = re.search(r"этап: (.+)", line)
+            if stage:
+                progress(stage.group(1).strip())
+            if line[:4] in ("  + ", "  ~ ", "  ! ", "  ? ", "  - ", "  * "):
+                await on_line(line[2], line[4:].strip())
+            elif line.strip():
+                log.info("%s", line[:300])
+        return await proc.wait(), tail
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+
+
+def _abs(path: str) -> Path:
+    p = Path(path)
+    return p if p.is_absolute() else CLIPMAKER / p
+
+
+async def _pack(mp4: Path, out: Path, name: str) -> dict[str, Any]:
+    """Готовый клип → файл для Telegram и данные для бота."""
+    meta_path, txt_path = mp4.with_suffix(".json"), mp4.with_suffix(".txt")
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    return {"file": name, "path": str(await _tg_version(mp4, out)), "title": meta.get("title"), "hook": meta.get("hook"),
+            "description": meta.get("description"), "tags": meta.get("tags") or [], "timecode": meta.get("timecode"),
+            "upload_text": txt_path.read_text(encoding="utf-8") if txt_path.exists() else "",
+            "duration": meta.get("duration"), "cut": meta.get("cut"), "score": meta.get("score"), "recipe": meta.get("recipe")}
+
+
+def _out() -> Path:
+    out = WORK / uuid.uuid4().hex
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
 async def step_clips(p: dict[str, Any], progress) -> dict[str, Any]:
+    """Нарезка. Каждый готовый клип сразу уходит боту через progress.part, не дожидаясь остальных."""
     url = str(p.get("url", "")).strip()
     if not URL_RE.match(url):
         raise ValueError("Нужна ссылка YouTube или Twitch")
-    args = [sys.executable, "-m", "cs2clips", "--config", CONFIG, "run", url, "--force",
-            "--clips", str(max(1, min(10, int(p.get("clips", 5)))))]
+    args = ["run", url, "--force", "--fresh", "--clips", str(max(1, min(10, int(p.get("clips", 5)))))]
     for key, flag in (("length", "--length"), ("layout", "--layout"), ("from", "--from"), ("to", "--to"),
                       ("lang", "--lang")):
         if p.get(key):
             args += [flag, str(p[key])]
-    progress("скачиваю и ищу лучшие моменты")
-    proc = await asyncio.create_subprocess_exec(*args, cwd=str(CLIPMAKER), stdout=asyncio.subprocess.PIPE,
-                                                stderr=asyncio.subprocess.STDOUT,
-                                                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
-    made: list[Path] = []
-    tail: list[str] = []
-    assert proc.stdout
-    async for raw in proc.stdout:
-        line = raw.decode("utf-8", errors="replace").rstrip()
-        tail = (tail + [line])[-40:]
-        if line.startswith("  + "):
-            made.append(Path(line[4:].strip()))
-            progress(f"готово клипов: {len(made)}")
-        elif line.strip():
-            progress(line.strip()[:120])
-    code = await proc.wait()
-    if not made:
+    if p.get("wish"):
+        args.append("--wish=" + str(p["wish"])[:1500])
+    progress("смотрю видео")
+    out, notes, cant, reserve, jobs = _out(), [], [], [], []
+    sent = 0
+
+    async def on_line(kind: str, text: str) -> None:
+        nonlocal sent
+        if kind == "+":
+            n, sent = sent, sent + 1
+
+            async def ready() -> None:
+                progress.part(await _pack(_abs(text), out, f"clip_{n:02d}.mp4"))
+            jobs.append(asyncio.create_task(ready()))
+        elif kind == "~":
+            notes.append(text)
+        elif kind == "!":
+            cant.append(text)
+        elif kind == "?":
+            try:
+                reserve.append(json.loads(_abs(text).read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                log.warning("Запасной момент не прочитан: %s", text)
+
+    code, tail = await _cli(args, progress, on_line)
+    for r in await asyncio.gather(*jobs, return_exceptions=True):
+        if isinstance(r, Exception):
+            log.error("Клип не упакован: %r", r)
+    if not progress.parts:
         raise RuntimeError(f"Клипы не получились (код {code}):\n" + "\n".join(tail))
-    out = WORK / uuid.uuid4().hex
-    out.mkdir(parents=True, exist_ok=True)
-    files: dict[str, Path] = {}
-    clips: list[dict[str, Any]] = []
-    for i, mp4 in enumerate(made):
-        mp4 = mp4 if mp4.is_absolute() else CLIPMAKER / mp4
-        meta_path, txt_path = mp4.with_suffix(".json"), mp4.with_suffix(".txt")
-        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
-        text = txt_path.read_text(encoding="utf-8") if txt_path.exists() else ""
-        tg = await _tg_version(mp4, out)
-        name = f"clip_{i:02d}.mp4"
-        files[name] = tg
-        clips.append({"file": name, "title": meta.get("title"), "hook": meta.get("hook"),
-                      "description": meta.get("description"), "tags": meta.get("tags") or [],
-                      "timecode": meta.get("timecode"), "upload_text": text,
-                      "duration": round(meta.get("end", 0) - meta.get("start", 0), 1) if meta else None})
-    return {"files": files, "clips": clips}
+    return {"count": len(progress.parts), "notes": notes, "unsupported": cant, "reserve": reserve}
+
+
+async def step_clip_edit(p: dict[str, Any], progress) -> dict[str, Any]:
+    """Правка готового клипа: {recipe, request, reserve?: [...], another?: true}."""
+    recipe = p.get("recipe")
+    if not isinstance(recipe, dict) or not URL_RE.match(str((recipe.get("stream") or {}).get("url", ""))):
+        raise ValueError("Нет рецепта клипа")
+    out = _out()
+    rp = out / f"recipe_{out.name[:8]}.json"
+    rp.write_text(json.dumps(recipe, ensure_ascii=False), encoding="utf-8")
+    args = ["edit", "--recipe", str(rp), "--request=" + str(p.get("request", ""))[:1500]]
+    if p.get("another"):
+        args.append("--another")
+    files = []
+    for i, r in enumerate(p.get("reserve") or []):
+        f = out / f"reserve_{i}.json"
+        f.write_text(json.dumps(r, ensure_ascii=False), encoding="utf-8")
+        files.append(str(f))
+    if files:
+        args += ["--reserve", *files]
+    res: dict[str, Any] = {"notes": [], "unsupported": [], "used_reserve": None, "none": None}
+    made: list[Path] = []
+
+    async def on_line(kind: str, text: str) -> None:
+        if kind == "+":
+            made.append(_abs(text))
+        elif kind == "~":
+            res["notes"].append(text)
+        elif kind == "!":
+            res["unsupported"].append(text)
+        elif kind == "-":
+            res["used_reserve"] = int(text)
+        elif kind == "*":
+            res["none"] = text
+
+    code, tail = await _cli(args, progress, on_line)
+    if made:
+        progress.part(await _pack(made[0], out, "clip_00.mp4"))
+    elif res["none"] is None:
+        raise RuntimeError(f"Правка не получилась (код {code}):\n" + "\n".join(tail))
+    return res

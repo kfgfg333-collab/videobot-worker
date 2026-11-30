@@ -3,11 +3,11 @@ from __future__ import annotations
 import datetime as dt
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import Config
-from .util import ROOT, log, slug
+from .util import ROOT, ffmpeg, log, run, slug
 
 try:
     import yt_dlp
@@ -39,6 +39,8 @@ class StreamInfo:
     platform: str = "other"
     uploader: str = ""
     channel_name: str = ""
+    # Самые пересматриваемые места YouTube: (начало, конец, 0..1). Есть у видео с просмотрами.
+    heatmap: list[tuple[float, float, float]] = field(default_factory=list)
 
     @property
     def end_ts(self) -> float:
@@ -164,6 +166,11 @@ def video_to_stream(url: str) -> StreamInfo:
         platform=platform,
         uploader=str(info.get("uploader") or ""),
         channel_name=str(info.get("channel") or ""),
+        heatmap=[
+            (float(h["start_time"]), float(h["end_time"]), float(h["value"]))
+            for h in info.get("heatmap") or []
+            if h.get("value") is not None
+        ],
     )
 
 
@@ -240,34 +247,30 @@ def download_audio(
     # Аудио уже скачано прошлым (прерванным) запуском — не качаем заново.
     for existing in sorted(dest_dir.glob(f"{stem}.*")):
         if (
-            existing.suffix.lower() in (".opus", ".m4a", ".mp3", ".ogg")
+            existing.suffix.lower() in (".opus", ".m4a", ".mp3", ".ogg", ".webm", ".mp4")
             and existing.stat().st_size > min_size
         ):
             log(f"аудио уже скачано: {existing.name}")
             return existing
 
-    extra: dict = {}
     if is_ranged:
-        from yt_dlp.utils import download_range_func
-
-        extra["download_ranges"] = download_range_func(
-            None, [(r_start, r_end if r_end is not None else 86400.0 * 7)]
-        )
-        extra["force_keyframes_at_cuts"] = True
+        # Целиком звук качается быстрее, чем отрезок: отрезок тянет ffmpeg, и YouTube его притормаживает
+        full = download_audio(url, dest_dir)
+        out = dest_dir / f"{stem}{full.suffix}"
+        cmd = [ffmpeg(), "-v", "error", "-nostdin", "-y", "-ss", f"{r_start:.3f}"]
+        if r_end is not None:
+            cmd += ["-t", f"{r_end - r_start:.3f}"]
+        run([*cmd, "-i", str(full), "-vn", "-c", "copy", str(out)], timeout=600)
+        return out
 
     outtmpl = str(dest_dir / f"{stem}.%(ext)s")
     opts = _ydl_opts(
-        format="bestaudio[ext=opus]/bestaudio/best",
+        # 96–128 кбит/с хватает и распознаванию, и поиску громких мест; пережимать (минута на часовом видео) незачем
+        format="bestaudio[abr<=140]/bestaudio/worst[acodec!=none]/best",
         outtmpl=outtmpl,
         skip_download=False,
-        postprocessors=[
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "opus",
-                "preferredquality": "96",
-            }
-        ],
-        **extra,
+        concurrent_fragment_downloads=8,
+        http_chunk_size=10 << 20,
     )
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([url])
@@ -279,6 +282,7 @@ def download_audio(
             ".mp3",
             ".wav",
             ".ogg",
+            ".mp4",
         ):
             return candidate
     raise RuntimeError(f"аудио для {url} не скачалось")
@@ -321,6 +325,11 @@ def download_section(
         force_keyframes_at_cuts=True,
         merge_output_format="mp4",
         concurrent_fragment_downloads=4,
+        # Участок всё равно перекодируется ради точного реза: делаем это быстро и сразу в 30 к/с
+        external_downloader_args={
+            "ffmpeg_o": ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-r", "30",
+                         "-c:a", "aac", "-b:a", "192k"]
+        },
     )
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([url])

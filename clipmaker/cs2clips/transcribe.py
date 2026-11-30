@@ -262,6 +262,13 @@ def transcribe_window(
     return result
 
 
+def detect_language(cfg: Config, wav_path: Path) -> tuple[str, float]:
+    from faster_whisper.audio import decode_audio
+
+    res = load_model(cfg).detect_language(decode_audio(str(wav_path)))
+    return str(res[0]), float(res[1])
+
+
 def unload_model() -> None:
     """Освобождает видеопамять перед LLM: на 4 ГБ обе модели сразу не помещаются."""
     global _MODEL, _MODEL_KEY, _BATCHED

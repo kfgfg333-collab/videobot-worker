@@ -376,15 +376,17 @@ STEPS["noop"] = step_noop
 
 # Нарезка Клипов — если на машине есть Clipmaker
 try:
-    from clips_step import CLIPMAKER, step_clips
+    from clips_step import CLIPMAKER, step_clip_edit, step_clips
 
     async def _clips(p: dict[str, Any], progress: Progress) -> dict[str, Any]:
-        # Видеокарта одна: освобождаем её от моделей Студии, нарезка поднимет свои (Whisper + Ollama)
-        await _comfy.free()
-        llm.unload()
+        if os.environ.get("SKIP_STUDIO") != "1":
+            # Видеокарта одна: освобождаем её от моделей Студии, нарезка поднимет свои (Whisper + Ollama)
+            await _comfy.free()
+            llm.unload()
         return await step_clips(p, progress)
 
     if (CLIPMAKER / "cs2clips").exists():
         STEPS["clips"] = _clips
+        STEPS["clip_edit"] = step_clip_edit
 except ImportError:  # pragma: no cover
     pass

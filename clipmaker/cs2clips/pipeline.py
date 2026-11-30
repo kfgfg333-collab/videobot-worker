@@ -9,6 +9,8 @@ from pathlib import Path
 from . import audio as audio_mod
 from . import chat as chat_mod
 from . import facecam
+from . import pace as pace_mod
+from . import spec as spec_mod
 from . import llm as llm_mod
 from . import music as music_mod
 from . import speakers as speakers_mod
@@ -16,13 +18,14 @@ from . import subtitles
 from . import tts as tts_mod
 from .bounds import choose_bounds
 from .config import Config
-from .detect import Candidate, find_candidates
+from .detect import Candidate, find_candidates, heat_profile
 from .ingest import StreamInfo, download_audio, download_section, timecode_url
 from .llm import ClipPlan, plan_clips
 from .render import layout, render
 from .state import State
 from .transcribe import (
     Segment,
+    detect_language,
     Word,
     ngrams,
     promo_score,
@@ -67,7 +70,10 @@ def _transcribe_candidates(
     transcripts: dict[int, list[Segment]] = {}
     wav_paths: dict[int, tuple[Path, float]] = {}
     upper = stream.duration if range_end is None else min(stream.duration, range_end)
-    for cand in candidates:
+    if cfg.language == "auto":
+        cfg.language = _guess_language(cfg, audio_path, candidates, range_start, work)
+    for num, cand in enumerate(candidates, 1):
+        log(f"этап: слушаю речь, место {num} из {len(candidates)}")
         lo = max(range_start, cand.peak - cfg.context_before)
         hi = min(upper, cand.peak + cfg.context_after)
         wav = work / f"cand_{cand.index:02d}.wav"
@@ -86,6 +92,46 @@ def _transcribe_candidates(
                 pass
         transcripts[cand.index] = segments
     return transcripts, wav_paths
+
+
+def _guess_language(cfg: Config, audio_path: Path, candidates: list[Candidate], base: float, work: Path) -> str:
+    """Язык видео — по трём местам, большинством: по одному шумному месту Whisper ошибается."""
+    votes: dict[str, float] = {}
+    for cand in candidates[:: max(1, len(candidates) // 3)][:3]:
+        wav = work / "lang.wav"
+        try:
+            audio_mod.cut_wav(audio_path, cand.peak - base - 10, cand.peak - base + 25, wav)
+            lang, prob = detect_language(cfg, wav)
+            votes[lang] = votes.get(lang, 0.0) + prob
+        except Exception as exc:  # noqa: BLE001
+            warn(f"язык не определился: {type(exc).__name__}")
+        finally:
+            wav.unlink(missing_ok=True)
+    lang = max(votes, key=votes.get) if votes else "ru"
+    log(f"язык видео: {lang}")
+    return lang
+
+
+def _fill_length(cfg: Config, segs: list[Segment], start: float, end: float) -> tuple[float, float]:
+    """Пауз много — после вырезки клип стал бы короче минимума. Добираем соседние фразы, сначала до момента, потом после."""
+    if cfg.pace == "off":
+        return start, end
+    segs = sorted((s for s in segs if s.words), key=lambda s: s.start)
+
+    def kept(a: float, b: float) -> float:
+        return pace_mod.build(_relative_words(segs, a, b), b - a, cfg.pace).duration
+
+    before = [s.start for s in segs if s.start < start - 0.3][::-1]
+    after = [s.end for s in segs if s.end > end + 0.3]
+    while kept(start, end) < cfg.min_len and (before or after):
+        if before and (len(before) >= len(after) or not after):
+            nxt = (before.pop(0) - 0.1, end)
+        else:
+            nxt = (start, after.pop(0) + 0.2)
+        if nxt[1] - nxt[0] > min(180.0, cfg.max_len * 2):
+            break
+        start, end = nxt
+    return round(max(0.0, start), 2), round(end, 2)
 
 
 def _save_transcripts(
@@ -182,33 +228,6 @@ def _relative_words(segments: list[Segment], start: float, end: float) -> list[W
     return words
 
 
-def _peak_offsets(audio, cand: Candidate) -> list[float]:
-    peaks = audio.peak_times(cand.start, cand.end)
-    offsets = sorted(p - cand.start for p in peaks)
-    # Разносим зум-акценты, чтобы не дёргалось каждую секунду, и не трогаем хук.
-    spaced: list[float] = []
-    for offset in offsets:
-        if offset < 2.5:
-            continue
-        if all(abs(offset - other) > 4.0 for other in spaced):
-            spaced.append(offset)
-    return spaced[:3]
-
-
-def format_upload_text(plan: ClipPlan, stream: StreamInfo) -> str:
-    link = timecode_url(stream.url, stream.platform, plan.candidate.start)
-    lines = [
-        plan.title,
-        "",
-        plan.description or plan.hook,
-        "",
-        f"Источник: {link}",
-        "",
-        " ".join("#" + t.replace(" ", "") for t in plan.tags),
-    ]
-    return "\n".join(lines)
-
-
 def _dedup_overlaps(
     candidates: list[Candidate], max_overlap: float = 15.0
 ) -> list[Candidate]:
@@ -235,7 +254,8 @@ def _dedup_overlaps(
 
 
 def process_stream(
-    cfg: Config, state: State, stream: StreamInfo, used_music: set[str] | None = None
+    cfg: Config, state: State, stream: StreamInfo, used_music: set[str] | None = None, on_clip=None, on_reserve=None,
+    style: dict | None = None,
 ) -> list[Path]:
     used_music = used_music if used_music is not None else set()
     work = _work_dir(cfg, stream)
@@ -252,6 +272,12 @@ def process_stream(
         warn(f"некорректный отрезок: {r_start:.0f}–{r_end:.0f} с")
         return []
 
+    # Чат качается, пока качается и разбирается звук: раньше это были минуты ожидания подряд
+    side = ThreadPoolExecutor(2)
+    chat_task = side.submit(
+        chat_mod.load_or_fetch, cfg.state, stream.video_id, stream.url, stream.duration, start_ts=stream.start_ts
+    )
+    log("этап: скачиваю звук")
     try:
         audio_path = download_audio(
             stream.url,
@@ -260,14 +286,12 @@ def process_stream(
             end=r_end if has_range else None,
         )
     except Exception as exc:
+        side.shutdown(wait=False, cancel_futures=True)
         warn(f"аудио не скачалось: {exc}")
         return []
 
-    try:
-        features = audio_mod.analyze(audio_path)
-    except Exception as exc:
-        warn(f"анализ аудио не удался: {exc}")
-        return []
+    log("этап: ищу яркие места")
+    loud_task = side.submit(audio_mod.analyze, audio_path)
 
     speech_name = (
         f"speech_{int(r_start)}_{int(r_end)}.npy" if has_range else "speech.npy"
@@ -280,13 +304,18 @@ def process_stream(
         )
         speech = None
 
-    chat_features = chat_mod.load_or_fetch(
-        cfg.state,
-        stream.video_id,
-        stream.url,
-        stream.duration,
-        start_ts=stream.start_ts,
-    )
+    try:
+        features = loud_task.result()
+    except Exception as exc:
+        side.shutdown(wait=False, cancel_futures=True)
+        warn(f"анализ аудио не удался: {exc}")
+        return []
+    try:
+        chat_features = chat_task.result(timeout=90)
+    except Exception as exc:  # noqa: BLE001 — чат не обязателен
+        warn(f"чат не загрузился ({type(exc).__name__})")
+        chat_features = None
+    side.shutdown(wait=False)
     ranged_chat = chat_features
     if has_range and chat_features is not None:
         lo_s = int(max(0, r_start))
@@ -296,8 +325,15 @@ def process_stream(
             per_sec=sub, total=int(sub.sum()), duration=float(len(sub))
         )
 
+    if not cfg.focus:  # под два клипа незачем разбирать двадцать мест: минуты машины и ожидания
+        cfg.candidates = min(cfg.candidates, max(8, cfg.count_per_stream * 4))
+    heat = heat_profile(stream.heatmap, stream.duration) if stream.heatmap else None
+    if heat is not None and has_range:
+        heat = heat[int(r_start):int(r_end) + 1]
+    if heat is not None:
+        log("учитываю места, которые чаще всего пересматривают зрители")
     candidates = find_candidates(
-        cfg, features, ranged_chat, features.duration, speech
+        cfg, features, ranged_chat, features.duration, speech, heat
     )
     if has_range:
         for cand in candidates:
@@ -349,6 +385,7 @@ def process_stream(
             except OSError:
                 pass
     _save_transcripts(work, candidates, transcripts)
+    log("этап: выбираю лучшие моменты")
     llm_mod.ensure_server(cfg)
 
     bounds_sources: dict[int, str] = {}
@@ -357,8 +394,7 @@ def process_stream(
         new_start, new_end, source = choose_bounds(
             cfg, cand, transcripts.get(cand.index, []), features
         )
-        cand.start = new_start
-        cand.end = new_end
+        cand.start, cand.end = _fill_length(cfg, transcripts.get(cand.index, []), new_start, new_end)
         bounds_sources[cand.index] = source
 
     llm_workers = max(1, int(os.environ.get("CS2CLIPS_LLM_PARALLEL", "1")))
@@ -424,67 +460,56 @@ def process_stream(
     clip_dir = work / "clips"
     clip_dir.mkdir(exist_ok=True)
 
-    eligible: list[tuple[int, ClipPlan]] = []
-    for order, plan in enumerate(plans):
-        if plan.rank < 3.0:
-            log(
-                f"момент {plan.candidate.start:.0f}: низкая оценка ({plan.rank:.1f}) — пропуск"
-            )
-            continue
-        if state.used_window(stream.video_id, plan.candidate.start, plan.candidate.end):
-            continue
-        eligible.append((order, plan))
-
-    def _one(item: tuple[int, ClipPlan]) -> tuple[Path | None, Exception | None]:
-        order, plan = item
+    eligible: list[dict] = []
+    for plan in plans:
         cand = plan.candidate
-        log(
-            f"клип: {cand.start:.0f}–{cand.end:.0f} c "
-            f"[{plan.kind}/{plan.mood}] «{plan.hook}»"
-        )
-        try:
-            return _build_clip(
-                cfg,
-                stream,
-                cand,
-                plan,
-                transcripts,
-                features,
-                order,
-                clip_dir,
-                used_music,
-                bounds_source=bounds_sources.get(cand.index, "heuristic"),
-            ), None
-        except Exception as exc:  # noqa: BLE001
-            return None, exc
+        if plan.rank < 3.0:
+            log(f"момент {cand.start:.0f}: низкая оценка ({plan.rank:.1f}) — пропуск")
+            continue
+        if state.used_window(stream.video_id, cand.start, cand.end):
+            continue
+        recipe = make_recipe(cfg, stream, plan, transcripts, features, bounds_sources.get(cand.index, "heuristic"))
+        recipe["style"] = dict(style or {})
+        eligible.append(recipe)
 
-    # Несколько клипов собираются одновременно: пока один рендерится на CPU,
-    # следующий уже скачивается. Порядок по оценке сохраняется.
+    total = min(cfg.count_per_stream, len(eligible))
+    done_lock = threading.Lock()
+
+    def _one(item: tuple[int, dict]) -> Path | None:
+        order, recipe = item
+        log(f"этап: монтирую клип {order + 1} из {total}")
+        log(f"клип: {recipe['start']:.0f}–{recipe['end']:.0f} c [{recipe['kind']}/{recipe['mood']}] «{recipe['hook']}»")
+        try:
+            path = render_recipe(cfg, recipe, clip_dir / f"src_{order:02d}", used_music)
+        except Exception as exc:  # noqa: BLE001
+            warn(f"клип на {recipe['start']:.0f} c не собрался: {type(exc).__name__}: {exc}")
+            return None
+        with done_lock:
+            made.append(path)
+            state.add_clip(stream.video_id, stream.channel, recipe["title"], recipe["start"], recipe["end"],
+                           recipe["rank"], str(path))
+            if on_clip:
+                on_clip(path)
+        return path
+
+    # Клипы собираются одновременно: пока один рендерится, следующий уже скачивается. Готовый сразу отдаём.
     clip_workers = max(1, int(os.environ.get("CS2CLIPS_CLIP_PARALLEL", "1")))
-    while eligible and len(made) < cfg.count_per_stream:
+    queue = list(enumerate(eligible))
+    while queue and len(made) < cfg.count_per_stream:
         need = cfg.count_per_stream - len(made)
-        batch, eligible = eligible[:need], eligible[need:]
+        batch, queue = queue[:need], queue[need:]
         if clip_workers > 1 and len(batch) > 1:
             with ThreadPoolExecutor(min(clip_workers, len(batch))) as ex:
                 results = list(ex.map(_one, batch))
         else:
             results = [_one(item) for item in batch]
-        for (_, plan), (path, exc) in zip(batch, results):
-            cand = plan.candidate
-            if path is None:
-                failed += 1
-                warn(f"клип на {cand.start:.0f} c не собрался: {type(exc).__name__}: {exc}")
-                continue
-            made.append(path)
-            state.add_clip(
-                stream.video_id,
-                stream.channel,
-                plan.title,
-                cand.start,
-                cand.end,
-                plan.rank,
-                str(path),
-            )
+        failed += sum(r is None for r in results)
+
+    # Запасные моменты: клиент попросит «другой» — смонтируем сразу, без нового анализа
+    for order, recipe in queue[:5]:
+        write_json(cfg.output / "reserve" / f"{stream.video_id}_{os.getpid()}_{order:02d}.json", recipe)
+        if on_reserve:
+            on_reserve(cfg.output / "reserve" / f"{stream.video_id}_{os.getpid()}_{order:02d}.json")
 
     cleanup_dir(clip_dir)
     # Если все клипы упали на скачивании/рендере — это сбой, а не «пустой стрим»:
@@ -525,84 +550,172 @@ def _shortest_track(info: dict) -> float:
     return float(info.get("format", {}).get("duration") or 0.0)
 
 
-def _build_clip(
-    cfg: Config,
-    stream: StreamInfo,
-    cand: Candidate,
-    plan: ClipPlan,
-    transcripts: dict[int, list[Segment]],
-    features,
-    order: int,
-    clip_dir: Path,
-    used_music: set[str],
-    bounds_source: str = "heuristic",
-) -> Path:
-    start = max(0.0, cand.start - MARGIN)
-    end = min(stream.duration, cand.end + MARGIN)
-    trim = cand.start - start  # сколько срезать в начале, чтобы 0 c клипа = cand.start
+CONTEXT = 45.0  # столько секунд речи вокруг клипа храним в рецепте, чтобы правки могли сдвинуть границы
 
-    workdir = clip_dir / f"src_{order:02d}"
+
+def make_recipe(cfg: Config, stream: StreamInfo, plan: ClipPlan, transcripts, features, bounds_source: str) -> dict:
+    """Всё, что нужно, чтобы собрать клип (и пересобрать с правками) без нового анализа видео."""
+    cand = plan.candidate
+    lo, hi = max(0.0, cand.start - CONTEXT), min(stream.duration, cand.end + CONTEXT)
+    segs = _inside(transcripts.get(cand.index, []), lo, hi)
+    known = [cand.peak - cfg.context_before, cand.peak + cfg.context_after]
+    grid = [lo + k * 0.25 for k in range(int((hi - lo) / 0.25) + 1)]
+    return {
+        "v": 1,
+        "stream": {k: getattr(stream, k) for k in (
+            "video_id", "title", "channel", "duration", "start_ts", "url", "platform", "uploader", "channel_name")},
+        "start": cand.start, "end": cand.end, "peak": cand.peak, "kind": plan.kind, "mood": plan.mood,
+        "hook": plan.hook, "title": plan.title, "description": plan.description, "tags": plan.tags,
+        "summary": plan.summary, "reason": plan.reason, "rank": round(plan.rank, 2), "speech": cand.speech,
+        "bounds_source": bounds_source,
+        "known": [round(max(0.0, known[0]), 1), round(known[1], 1)],
+        "segments": [[round(x.start, 2), round(x.end, 2), x.speaker, x.text,
+                      [[round(w.start, 2), round(w.end, 2), w.text] for w in x.words]] for x in segs],
+        "peaks": [round(p, 2) for p in features.peak_times(lo, hi)[:12]],
+        "loud_from": round(lo, 2), "loud": [int(round(features.z_at(t) * 10)) for t in grid],
+        "drops": [], "style": {}, "replace": [],
+    }
+
+
+def recipe_segments(recipe: dict) -> list[Segment]:
+    return [Segment(start=a, end=b, text=t, speaker=sp, words=[Word(start=x, end=y, text=w, speaker=sp) for x, y, w in ws])
+            for a, b, sp, t, ws in recipe["segments"]]
+
+
+def _loud_fn(recipe: dict):
+    z, base, start = recipe.get("loud") or [], recipe.get("loud_from", 0.0), recipe["start"]
+
+    def loud(a: float, b: float) -> bool:
+        lo, hi = int((start + a - base) / 0.25), int((start + b - base) / 0.25) + 1
+        seg = z[max(0, lo):max(0, hi)]
+        return len(seg) >= 2 and sum(v >= pace_mod.LOUD_Z * 10 for v in seg) >= max(2, len(seg) * 0.15)
+
+    return loud
+
+
+def _alive_fn(cfg: Config, recipe: dict, segment: Path, trim: float, length: float):
+    """Есть ли в паузе жизнь: громкий звук или речь, которую распознаватель пропустил."""
+    loud = _loud_fn(recipe)
+    if cfg.pace == "tight":
+        return loud
+    try:
+        probs, step = audio_mod.speech_probs(segment, trim, length)
+    except Exception as exc:  # noqa: BLE001
+        warn(f"проверка пауз без VAD ({type(exc).__name__})")
+        return loud
+
+    def alive(a: float, b: float) -> bool:
+        if b - a > 2.5:  # долгая речь без единого слова — это персонажи игры или чужой язык, а не ведущий
+            return loud(a, b)
+        seg = probs[int(max(0.0, a) / step):int(max(0.0, b) / step) + 1]
+        return loud(a, b) or float((seg > 0.6).sum()) * step >= 0.35
+
+    return alive
+
+
+def _fix_words(words: list[Word], replace: list[dict]) -> list[Word]:
+    """Правки распознавания: «from» может быть и фразой из нескольких слов."""
+    norm = lambda t: "".join(ch for ch in t.lower().replace("ё", "е") if ch.isalnum())  # noqa: E731
+    for pair in replace:
+        src = [norm(x) for x in pair["from"].split() if norm(x)]
+        dst = pair["to"].split()
+        if not src:
+            continue
+        out, i = [], 0
+        while i < len(words):
+            if [norm(w.text) for w in words[i:i + len(src)]] == src:
+                a, b = words[i].start, words[i + len(src) - 1].end
+                step = (b - a) / max(1, len(dst))
+                out += [Word(start=a + k * step, end=a + (k + 1) * step, text=t, speaker=words[i].speaker) for k, t in enumerate(dst)]
+                i += len(src)
+            else:
+                out.append(words[i])
+                i += 1
+        words = out
+    return words
+
+
+def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str] | None = None) -> Path:
+    """Скачивает участок и собирает клип по рецепту."""
+    used_music = used_music if used_music is not None else set()
+    stream = StreamInfo(**recipe["stream"])
+    cfg = spec_mod.apply(cfg, recipe.get("style") or {})
+    c_start, c_end = float(recipe["start"]), float(recipe["end"])
+    start = max(0.0, c_start - MARGIN)
+    end = min(stream.duration, c_end + MARGIN)
+    trim = c_start - start  # сколько срезать в начале, чтобы 0 c клипа = начало момента
+
     wanted = end - start
     # yt-dlp иногда отдаёт фрагмент, где видео оборвалось раньше звука: общая длина
     # файла нормальная, а картинка кончается на середине. Смотрим каждую дорожку.
     for attempt in (1, 2):
-        segment = download_section(
-            stream.url, start, end, workdir, max_height=cfg.quality
-        )
+        segment = download_section(stream.url, start, end, workdir, max_height=cfg.quality)
         info = probe(segment)
         actual = _shortest_track(info)
         if actual >= wanted - 1.0 or attempt == 2:
             break
-        warn(
-            f"фрагмент {start:.0f}-{end:.0f}: дорожка оборвалась на {actual:.1f} из "
-            f"{wanted:.1f} c — скачиваю ещё раз"
-        )
-    duration = min(cand.end - cand.start, actual - trim)
-    if duration < cfg.min_len * 0.6:
+        warn(f"фрагмент {start:.0f}-{end:.0f}: дорожка оборвалась на {actual:.1f} из {wanted:.1f} c — скачиваю ещё раз")
+    src_dur = min(c_end - c_start, actual - trim)
+    if src_dur < min(cfg.min_len, c_end - c_start) * 0.6:
         raise RuntimeError(f"фрагмент скачался слишком коротким ({actual:.1f} c)")
     if actual < wanted - 1.0:
-        warn(f"клип укорочен до {duration:.1f} c: видео во фрагменте короче звука")
+        warn(f"клип укорочен до {src_dur:.1f} c: видео во фрагменте короче звука")
 
-    video_stream = next(
-        (s for s in info.get("streams", []) if s.get("codec_type") == "video"), {}
-    )
+    video_stream = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), {})
     src_w = int(video_stream.get("width") or 1920)
     src_h = int(video_stream.get("height") or 1080)
 
-    words = (
-        _relative_words(
-            transcripts.get(cand.index, []), cand.start, cand.start + duration
-        )
-        if cfg.subs_enabled
-        else []
-    )
+    # Правка ушла за пределы распознанного — дослушиваем сам фрагмент
+    segments = recipe_segments(recipe)
+    known = recipe.get("known") or [c_start, c_end]
+    if c_start < known[0] - 1 or c_end > known[1] + 1:
+        try:
+            wav = audio_mod.cut_wav(segment, 0, actual, workdir / "extra.wav")
+            heard = transcribe_window(cfg, wav, offset=start)
+            unload_model()
+            segments = [s for s in segments if s.start >= known[0] and s.end <= known[1]]
+            segments += [s for s in heard if s.start < known[0] or s.end > known[1]]
+            segments.sort(key=lambda s: s.start)
+        except Exception as exc:  # noqa: BLE001
+            warn(f"новый кусок не распознан ({type(exc).__name__}: {exc})")
+
+    words = _relative_words(segments, c_start, c_start + src_dur)
+    drops = [(a - c_start, b - c_start) for a, b in recipe.get("drops") or []]
+    tm = pace_mod.build(words, src_dur, cfg.pace, _alive_fn(cfg, recipe, segment, trim, src_dur), drops, cfg.speed)
+    duration = tm.duration
+    if duration < 5:
+        tm = pace_mod.build(words, src_dur, "off", None, None, cfg.speed)
+        duration = tm.duration
+    if src_dur - duration * cfg.speed > 0.5:
+        log(f"вырезано пустоты: {src_dur - duration * cfg.speed:.1f} c, осталось {duration:.1f} c")
+    words = tm.words(_fix_words(words, recipe.get("replace") or []))
+    mute = [(max(0.0, w.start - 0.04), w.end + 0.04) for w in words if spec_mod.is_bad(w.text)] if cfg.censor else []
 
     voice_path: Path | None = None
     voice_dur = 0.0
-    if cfg.tts_enabled and cfg.hook_enabled:
-        voice_path = tts_mod.synthesize(cfg, plan.hook, workdir / "voice.wav")
+    hook = recipe.get("hook") or ""
+    if cfg.tts_enabled and cfg.hook_enabled and hook:
+        voice_path = tts_mod.synthesize(cfg, hook, workdir / "voice.wav")
         if voice_path:
             voice_dur = media_duration(voice_path)
-
     if voice_dur:
         hook_dur = max(1.6, VOICE_DELAY + voice_dur + 0.35)
-    elif cfg.hook_enabled:
-        hook_dur = min(cfg.hook_seconds, duration * 0.4)
     else:
-        hook_dur = 0.0
+        hook_dur = min(cfg.hook_seconds, duration * 0.4) if cfg.hook_enabled else 0.0
 
     cam = None
-    try:
-        cam = facecam.detect_facecam(segment)
-    except Exception as exc:
-        warn(f"поиск вебки не удался ({type(exc).__name__}: {exc})")
+    if cfg.framing in ("auto", "split", "cover"):
+        try:
+            cam = facecam.detect_facecam(segment)
+        except Exception as exc:
+            warn(f"поиск вебки не удался ({type(exc).__name__}: {exc})")
 
     timeline: list[tuple[float, float, bool]] | None = None
     if cfg.framing == "auto" and cam is not None and cam.kind == "overlay":
         try:
             raw_tl = facecam.cam_timeline(segment, cam)
             if raw_tl:
-                timeline = facecam.trim_timeline(raw_tl, trim, duration)
+                timeline = tm.timeline(facecam.trim_timeline(raw_tl, trim, src_dur))
         except Exception as exc:
             warn(f"таймлайн вебки не построился ({type(exc).__name__}: {exc})")
 
@@ -618,26 +731,34 @@ def _build_clip(
         cfg,
         workdir / "subs.ass",
         duration=duration,
-        hook=plan.hook if cfg.hook_enabled else "",
+        hook=hook if cfg.hook_enabled else "",
         hook_dur=hook_dur,
-        words=words,
+        words=words if cfg.subs_enabled else [],
         channel=stream.channel,
         hook_y=lay.hook_y,
         subs_y=lay.subs_y,
         mode=lay.mode,
     )
 
+    mood = (recipe.get("style") or {}).get("music_mood") or recipe["mood"]
     with _MUSIC_LOCK:  # клипы собираются параллельно — трек не должен повториться
-        track = music_mod.pick(cfg, plan.mood, used_music)
+        track = music_mod.pick(cfg, mood, used_music)
         if track:
             used_music.add(str(track))
 
-    peaks = [p for p in _peak_offsets(features, cand) if p < duration - 1.0]
+    spaced: list[float] = []
+    for p in sorted(recipe.get("peaks") or []):
+        rel = p - c_start
+        if not (0 <= rel < src_dur and tm.kept(rel)):
+            continue
+        t = tm.at(rel)
+        if t >= 2.5 and t < duration - 1.0 and all(abs(t - o) > 4.0 for o in spaced):
+            spaced.append(t)
 
     out_dir = cfg.output / dt.datetime.now().strftime("%Y-%m-%d") / slug(stream.channel)
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_name = f"{slug(stream.channel)}_{stream.video_id}_{int(cand.start):05d}_{slug(plan.title, 30)}.mp4"
-    out_path = out_dir / out_name
+    uniq = f"_{os.getpid()}" if os.environ.get("CS2CLIPS_UNIQUE") else ""
+    out_path = out_dir / f"{slug(stream.channel)}_{stream.video_id}_{int(c_start):05d}{uniq}_{slug(recipe['title'], 30)}.mp4"
 
     render(
         cfg,
@@ -646,7 +767,7 @@ def _build_clip(
         ass=ass_path,
         voice=voice_path,
         music=track,
-        peaks=peaks,
+        peaks=spaced[:3],
         out=out_path,
         src_w=src_w,
         src_h=src_h,
@@ -654,8 +775,13 @@ def _build_clip(
         voice_delay=VOICE_DELAY,
         cam=cam,
         cam_timeline=timeline,
+        pieces=tm.pieces,
+        speed=tm.speed,
+        mute=mute,
     )
-
+    recipe = {**recipe, "segments": [[round(x.start, 2), round(x.end, 2), x.speaker, x.text,
+                                      [[round(w.start, 2), round(w.end, 2), w.text] for w in x.words]] for x in segments],
+              "known": [min(known[0], c_start), max(known[1], c_end)]}
     meta = {
         "video_id": stream.video_id,
         "channel": stream.channel,
@@ -664,30 +790,111 @@ def _build_clip(
         "platform": stream.platform,
         "layout": lay.mode,
         "cam_share": round(cam_share, 3),
-        "bounds_source": bounds_source,
-        "start": round(cand.start, 2),
-        "end": round(cand.start + duration, 2),
-        "timecode": hhmmss(cand.start),
-        "kind": plan.kind,
-        "mood": plan.mood,
-        "hook": plan.hook,
-        "title": plan.title,
-        "description": plan.description,
-        "tags": plan.tags,
-        "score": round(plan.rank, 2),
-        "reason": plan.reason,
-        "speech": cand.speech,
-        "transcript": " ".join(
-            s.text
-            for s in _inside(transcripts.get(cand.index, []), cand.start, cand.end)
-        ),
+        "bounds_source": recipe.get("bounds_source"),
+        "start": round(c_start, 2),
+        "end": round(c_start + src_dur, 2),
+        "duration": round(duration, 1),
+        "cut": round(src_dur - duration * cfg.speed, 1),
+        "timecode": hhmmss(c_start),
+        "kind": recipe["kind"],
+        "mood": mood,
+        "hook": hook,
+        "title": recipe["title"],
+        "description": recipe["description"],
+        "tags": recipe["tags"],
+        "score": recipe.get("rank"),
+        "reason": recipe.get("reason"),
+        "speech": recipe.get("speech"),
+        "transcript": " ".join(s.text for s in _inside(segments, c_start, c_end)),
         "voice": bool(voice_path),
         "music": track.name if track else None,
         "created": dt.datetime.now().isoformat(timespec="seconds"),
+        "recipe": recipe,
     }
     write_json(out_path.with_suffix(".json"), meta)
-    out_path.with_suffix(".txt").write_text(
-        format_upload_text(plan, stream),
-        encoding="utf-8",
-    )
+    out_path.with_suffix(".txt").write_text(upload_text(recipe, stream), encoding="utf-8")
     return out_path
+
+
+def upload_text(recipe: dict, stream: StreamInfo) -> str:
+    link = timecode_url(stream.url, stream.platform, recipe["start"])
+    tags = " ".join("#" + t.replace(" ", "") for t in recipe["tags"])
+    return "\n".join([recipe["title"], "", recipe["description"] or recipe["hook"], "", f"Источник: {link}", "", tags])
+
+
+# ---------------------------------------------------------------- правки готового клипа
+def edit_recipe(cfg: Config, recipe: dict, request: str) -> tuple[dict, dict]:
+    """Просьба клиента → новый рецепт. Возвращает (рецепт, {summary, unsupported, new_moment, moment_query})."""
+    segs = recipe_segments(recipe)
+    inside = [s for s in segs if s.end > recipe["start"] and s.start < recipe["end"]]
+    phrases = [(i, s.start, s.end, s.text) for i, s in enumerate(inside)]
+    got = spec_mod.parse_edit(cfg, request, recipe, phrases)
+    return apply_edit(recipe, got, inside), {
+        "summary": got["summary"], "unsupported": got["unsupported"],
+        "new_moment": bool(got["edit"].get("new_moment")), "moment_query": got["edit"].get("moment_query", ""),
+        "changed": bool(got["style"] or got["edit"]),
+    }
+
+
+def apply_edit(recipe: dict, got: dict, inside: list[Segment]) -> dict:
+    new = {**recipe, "style": {**(recipe.get("style") or {}), **got["style"]}}
+    e, dur = got["edit"], float(recipe["stream"]["duration"])
+    start, end = recipe["start"], recipe["end"]
+    if "start_at" in e:
+        start = e["start_at"]
+        if "end_at" not in e:
+            end = start + (recipe["end"] - recipe["start"])
+    if "end_at" in e:
+        end = e["end_at"]
+    start += e.get("cut_start", 0.0) - e.get("start_earlier", 0.0)
+    end += e.get("end_later", 0.0) - e.get("cut_end", 0.0)
+    fixed_start = any(k in e for k in ("start_at", "start_earlier", "cut_start"))
+    drops = list(recipe.get("drops") or [])
+    for i in e.get("drop") or []:
+        if i < len(inside):
+            drops.append([round(inside[i].start - 0.05, 2), round(inside[i].end + 0.05, 2)])
+    if "target_len" in e:
+        want, peak = e["target_len"], recipe.get("peak", (start + end) / 2)
+        dropped = sum(min(b, end) - max(a, start) for a, b in drops if min(b, end) > max(a, start))
+        if end - start - dropped > want:
+            # Короче: сначала обрезаем по границе фразы после пика, остальное — с начала
+            ends = [s.end for s in inside if s.end >= min(peak, end) and start + want * 0.75 <= s.end - dropped <= start + want]
+            if ends:
+                end = max(ends) + 0.15
+            elif fixed_start:
+                end = start + want + dropped
+            else:
+                over = end - start - dropped - want
+                lead = [s.start for s in inside if start <= s.start <= start + over + 3 and s.start <= peak]
+                start = max(lead) - 0.1 if lead else start + over
+                end = min(end, start + want + dropped)
+        else:
+            end = start + want + dropped
+    start, end = max(0.0, start), min(dur, end)
+    if end - start > 180:
+        end = start + 180
+    if end - start >= 5:
+        new["start"], new["end"] = round(start, 2), round(end, 2)
+    new["drops"] = drops
+    new["replace"] = list(recipe.get("replace") or []) + list(e.get("replace") or [])
+    for k in ("hook", "title", "description", "tags"):
+        if e.get(k):
+            new[k] = e[k]
+    if e.get("hook"):
+        new["style"]["hook_on"] = True
+    return new
+
+
+def pick_reserve(cfg: Config, reserves: list[dict], query: str) -> int:
+    """Какой запасной момент подходит под просьбу (без просьбы — самый сильный). -1 — ни один."""
+    if not reserves:
+        return -1
+    if not query:
+        return 0
+    cards = "\n".join(f"{i}. {r.get('summary') or r['title']}" for i, r in enumerate(reserves, 1))
+    data = llm_mod._ask(cfg, f"Клиент хочет момент: «{query}».\nЕсть моменты:\n{cards}\n\n"
+                        "Верни JSON {\"best\": номер подходящего или 0, если ни один не подходит}.",
+                        schema={"type": "object", "properties": {"best": {"type": "integer", "minimum": 0, "maximum": len(reserves)}},
+                                "required": ["best"]}, system="Отвечай строго JSON.", temperature=0.0, num_predict=40)
+    best = (data or {}).get("best")
+    return best - 1 if isinstance(best, int) and 1 <= best <= len(reserves) else -1

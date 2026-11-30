@@ -31,12 +31,30 @@ class Config:
     range_start: float | None = None
     range_end: float | None = None
 
+    # --- правки клиента (spec.py) ---
+    subs_scale: float = 1.0
+    subs_pos: str = "auto"
+    subs_words: int = 0  # 0 — по раскладке
+    pace: str = "normal"
+    speed: float = 1.0
+    brightness: float = 0.0
+    contrast: float = 1.0
+    saturation: float = 1.0
+    volume_db: float = 0.0
+    mirror: bool = False
+    censor: bool = False
+    watermark_text: str = ""
+    cta_text: str = ""
+    focus: str = ""
+    avoid: str = ""
+
     # --- detect ---
     window: float = 60.0
     hop: float = 4.0
     min_gap: float = 120.0
     audio_weight: float = 1.0
     chat_weight: float = 0.9
+    heat_weight: float = 1.3
     candidates: int = 14
     min_speech: float = 0.25
     min_words_per_sec: float = 0.45
@@ -56,6 +74,8 @@ class Config:
     llm_base_url: str = "http://127.0.0.1:11434"
     llm_model: str = "qwen2.5:3b-instruct"
     llm_timeout: int = 180
+    llm_ctx: int = 3072
+    llm_speech_chars: int = 900
 
     # --- tts ---
     tts_enabled: bool = False
@@ -171,6 +191,9 @@ def load_config(path: Path | None = None) -> Config:
     if not 0.35 <= cfg.split_ratio <= 0.6:
         die("clips.split_ratio должен быть в диапазоне 0.35..0.6")
     cfg.zoom = num(clips, "zoom", 1.25, "clips")
+    cfg.pace = str(clips.get("pace", "normal"))
+    if cfg.pace not in ("off", "normal", "tight"):
+        die("clips.pace: допустимо off, normal или tight")
     if not 1.0 <= cfg.zoom <= 1.6:
         die("clips.zoom должен быть в диапазоне 1.0..1.6")
 
@@ -179,6 +202,7 @@ def load_config(path: Path | None = None) -> Config:
     cfg.min_gap = num(det, "min_gap", 120, "detect")
     cfg.audio_weight = num(det, "audio_weight", 1.0, "detect")
     cfg.chat_weight = num(det, "chat_weight", 0.9, "detect")
+    cfg.heat_weight = num(det, "heat_weight", 1.3, "detect")
     cfg.candidates = num(det, "candidates", 14, "detect", int)
     cfg.min_speech = num(det, "min_speech", 0.25, "detect")
     if not 0.0 <= cfg.min_speech <= 0.9:
@@ -204,6 +228,8 @@ def load_config(path: Path | None = None) -> Config:
     cfg.llm_base_url = str(llm.get("base_url", "http://127.0.0.1:11434")).rstrip("/")
     cfg.llm_model = str(llm.get("model", "qwen2.5:3b-instruct"))
     cfg.llm_timeout = num(llm, "timeout", 180, "llm", int)
+    cfg.llm_ctx = num(llm, "ctx", 3072, "llm", int)
+    cfg.llm_speech_chars = num(llm, "speech_chars", 900, "llm", int)
 
     cfg.tts_enabled = bool(tts.get("enabled", False))
     cfg.tts_voice = str(tts.get("voice", "ru_RU-dmitri-medium"))

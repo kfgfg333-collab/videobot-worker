@@ -44,11 +44,14 @@ KEEP_SEC = 2 * 3600
 # Нарезки почти всё время качают видео и монтируют на процессоре — несколько штук помещаются на одной машине.
 # Шаги Студии занимают всю видеокарту — идут строго по одному и не вместе с нарезками.
 CLIPS_PARALLEL = int(os.environ.get("CLIPS_PARALLEL", "2"))
+# Правки готового клипа короткие (минута-две): идут отдельной полосой и не ждут чужую нарезку.
+EDITS_PARALLEL = int(os.environ.get("EDITS_PARALLEL", "2"))
+CLIP_STEPS = ("clips", "clip_edit")
 LIGHT_STEPS = {"noop"}
 # Поэтапный запуск (start.sh): часть готова, когда появился файл READY_DIR/<часть>. Папки нет — машина поднята
 # целиком (или это тест), ничего не ждём.
 READY_DIR = Path(os.environ.get("READY_DIR", "/workspace/ready"))
-NEEDS = {"script": "script", "clips": "clips", "hero": "studio", "keyframes": "studio", "render": "studio"}
+NEEDS = {"script": "script", "clips": "clips", "clip_edit": "clips", "hero": "studio", "keyframes": "studio", "render": "studio"}
 
 
 def part_state(step: str) -> str:
@@ -72,6 +75,7 @@ class Task:
     progress: str = ""
     result: dict[str, Any] | None = None
     error: str | None = None
+    parts: list[dict[str, Any]] = field(default_factory=list)  # готовое по мере готовности: {"file", "path", ...}
     started: float | None = None
     finished: float | None = None
     created: float = field(default_factory=time.time)
@@ -112,6 +116,15 @@ class Server:
             return web.json_response({"state": "unknown"}, status=404)
         resp: dict[str, Any] = {"state": t.state, "progress": t.progress, "billable_seconds": t.billable,
                                 "queue_position": self._position(t)}
+        # Бот сообщает, сколько частей у него уже есть; отдаём по одной, чтобы ответ был небольшим
+        have = int(body.get("have") or 0)
+        if "have" in body and have < len(t.parts):
+            part = dict(t.parts[have])
+            path = Path(part.pop("path"))
+            resp["part"], resp["part_no"] = part, have
+            resp["part_b64"] = await asyncio.to_thread(lambda: base64.b64encode(path.read_bytes()).decode())
+            resp["state"] = "running"  # пока не забрали всё, задание не закончено
+            return web.json_response(resp)
         if t.state == "done" and t.result is not None:
             result = dict(t.result)
             files = result.pop("files", {})
@@ -158,18 +171,21 @@ class Server:
         queued = [t for t in self.tasks.values() if t.state == "queued"]
         running = [t for t in self.tasks.values() if t.state == "running"]
         return web.json_response({"ok": True, "queue": len(queued), "running": len(running),
-                                  "running_clips": sum(1 for t in running if t.step == "clips"),
-                                  "running_studio": sum(1 for t in running if t.step not in ("clips", *LIGHT_STEPS)),
+                                  "running_clips": sum(1 for t in running if t.step in CLIP_STEPS),
+                                  "running_studio": sum(1 for t in running if t.step not in (*CLIP_STEPS, *LIGHT_STEPS)),
                                   "clips_parallel": CLIPS_PARALLEL, "broken": broken_parts()})
 
     def _can_start(self, t: Task, running: list[Task]) -> bool:
         if t.step in LIGHT_STEPS:
             return True
         clips = sum(1 for r in running if r.step == "clips")
-        heavy = sum(1 for r in running if r.step not in ("clips", *LIGHT_STEPS))
+        edits = sum(1 for r in running if r.step == "clip_edit")
+        heavy = sum(1 for r in running if r.step not in (*CLIP_STEPS, *LIGHT_STEPS))
+        if t.step == "clip_edit":
+            return heavy == 0 and edits < EDITS_PARALLEL
         if t.step == "clips":
             return heavy == 0 and clips < CLIPS_PARALLEL
-        return heavy == 0 and clips == 0
+        return heavy == 0 and clips == 0 and edits == 0
 
     async def consumer(self) -> None:
         """Планировщик: запускает всё, что можно запустить, в порядке очереди."""
@@ -185,13 +201,13 @@ class Server:
                 if state == "waiting":  # ещё качаются модели: ждём бесплатно и никого не задерживаем
                     t.progress = "сервер докачивает модели"
                     continue
-                if blocked and t.step == "clips":
+                if blocked and t.step in CLIP_STEPS:
                     continue
                 if self._can_start(t, running):
                     t.state, t.started = "running", time.time()
                     running.append(t)
                     asyncio.create_task(self._run(t))
-                elif t.step not in ("clips", *LIGHT_STEPS):
+                elif t.step not in (*CLIP_STEPS, *LIGHT_STEPS):
                     blocked = True
             self.wake.clear()
             try:
@@ -203,6 +219,8 @@ class Server:
         def progress(msg: str) -> None:
             t.progress = msg
             log.info("[%s] %s", t.id[:8], msg)
+
+        progress.part, progress.parts = t.parts.append, t.parts
 
         try:
             t.result = await STEPS[t.step](t.payload, progress)

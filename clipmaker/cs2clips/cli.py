@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from . import llm
+from . import llm, spec
 from .config import Config, load_config
 from .pipeline import process_stream
 from .state import State
@@ -68,7 +68,8 @@ def _apply_overrides(cfg: Config, args: argparse.Namespace) -> None:
 def cmd_run(cfg: Config, args: argparse.Namespace) -> int:
     ensure_dirs(cfg.work, cfg.output, cfg.state, cfg.models)
     llm.ensure_server(cfg)
-    state = State(cfg.state / "state.db")
+    # --fresh: не помним, что резали раньше (на сервере одно видео присылают разные люди)
+    state = State(Path(":memory:") if getattr(args, "fresh", False) else cfg.state / "state.db")
     try:
         url = getattr(args, "url", None) or getattr(args, "url_flag", None)
         if not url:
@@ -76,6 +77,17 @@ def cmd_run(cfg: Config, args: argparse.Namespace) -> int:
         from .ingest import video_to_stream
 
         log(f"обрабатываю по ссылке: {url}")
+        style: dict = {}
+        wish = (getattr(args, "wish", None) or "").strip()
+        if wish:
+            llm.ensure_server(cfg)
+            style, order, cant, got = spec.parse_wish(cfg, wish)
+            spec.apply_wish(cfg, order)
+            log(f"пожелание: {order} {style}")
+            if got:
+                print(f"  ~ {got}", flush=True)
+            if cant:
+                print(f"  ! {cant}", flush=True)
         try:
             streams = [video_to_stream(url)]
         except Exception as exc:
@@ -105,15 +117,15 @@ def cmd_run(cfg: Config, args: argparse.Namespace) -> int:
         total = 0
         for stream in pending:
             try:
-                made = process_stream(cfg, state, stream, used_music)
+                made = process_stream(cfg, state, stream, used_music, style=style,
+                                      on_clip=lambda p: print(f"  + {p}", flush=True),
+                                      on_reserve=lambda p: print(f"  ? {p}", flush=True))
             except Exception as exc:
                 warn(
                     f"{stream.channel}: видео не обработано ({type(exc).__name__}: {exc})"
                 )
                 continue
             total += len(made)
-            for path in made:
-                print(f"  + {path}")
 
         stats = state.stats()
         print(
@@ -123,6 +135,50 @@ def cmd_run(cfg: Config, args: argparse.Namespace) -> int:
         return 0 if total else 1
     finally:
         state.close()
+
+
+def cmd_edit(cfg: Config, args: argparse.Namespace) -> int:
+    """Правка готового клипа по просьбе: --recipe файл --request текст [--reserve файлы…]."""
+    from .pipeline import edit_recipe, pick_reserve, render_recipe
+    from .util import cleanup_dir, read_json
+
+    ensure_dirs(cfg.work, cfg.output, cfg.state, cfg.models)
+    recipe = read_json(Path(args.recipe))
+    reserves = [r for r in (read_json(Path(x)) for x in args.reserve or []) if r]
+    if not recipe:
+        die("рецепт клипа не читается")
+    work = cfg.work / f"edit_{Path(args.recipe).stem}"
+    log("этап: разбираю просьбу")
+    if args.another:
+        if not reserves:
+            print("  * none", flush=True)
+            return 0
+        new = {**reserves[0], "style": recipe.get("style") or {}}
+        print("  - 0", flush=True)
+    else:
+        llm.ensure_server(cfg)
+        new, info = edit_recipe(cfg, recipe, args.request)
+        if info["summary"]:
+            print(f"  ~ {info['summary']}", flush=True)
+        if info["unsupported"]:
+            print(f"  ! {info['unsupported']}", flush=True)
+        if info["new_moment"]:
+            n = pick_reserve(cfg, reserves, info["moment_query"])
+            if n < 0:
+                print(f"  * {info['moment_query'] or 'none'}", flush=True)
+                return 0
+            new = {**reserves[n], "style": new["style"]}
+            print(f"  - {n}", flush=True)
+        elif not info["changed"]:
+            print("  * nothing", flush=True)
+            return 0
+    log("этап: монтирую")
+    try:
+        path = render_recipe(cfg, new, work)
+    finally:
+        cleanup_dir(work)
+    print(f"  + {path}", flush=True)
+    return 0
 
 
 def cmd_check(cfg: Config, args: argparse.Namespace) -> int:
@@ -522,7 +578,16 @@ def _main(argv: list[str] | None = None) -> int:
         dest="url_flag",
         help="то же, что позиционный аргумент (для совместимости)",
     )
+    p_run.add_argument("--wish", help="пожелание клиента к клипам своими словами")
+    p_run.add_argument("--fresh", action="store_true", help="не учитывать, что из этого видео уже резали")
     p_run.set_defaults(func=cmd_run)
+
+    p_edit = sub.add_parser("edit", help="переделать готовый клип по просьбе")
+    p_edit.add_argument("--recipe", required=True)
+    p_edit.add_argument("--request", default="")
+    p_edit.add_argument("--reserve", nargs="*")
+    p_edit.add_argument("--another", action="store_true", help="просто другой момент")
+    p_edit.set_defaults(func=cmd_edit)
 
     p_check = sub.add_parser(
         "check", help="проверить окружение и доступ к YouTube/Twitch"

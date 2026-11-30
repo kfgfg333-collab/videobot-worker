@@ -87,22 +87,35 @@ async def noop(p: dict[str, Any], progress) -> dict[str, Any]:
 STEPS = {"script": script, "hero": hero, "keyframes": keyframes, "render": render, "noop": noop}
 
 
-async def clips(p: dict[str, Any], progress) -> dict[str, Any]:
-    """Тестовая нарезка: 2 коротких клипа с текстами, как у настоящего Clipmaker."""
+async def _fake_clip(i: int, url: str, style: dict | None = None) -> dict[str, Any]:
     out = WORK / uuid.uuid4().hex
     out.mkdir(parents=True, exist_ok=True)
-    files, items = {}, []
-    for i in range(int(p.get("clips", 2)) if int(p.get("clips", 2)) <= 3 else 3):
-        await asyncio.sleep(DELAY)
-        f = out / f"clip_{i:02d}.mp4"
-        await montage.run("ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=1080x1920:r=30:d=4",
-                          "-f", "lavfi", "-i", "sine=f=440:d=4", "-shortest", "-pix_fmt", "yuv420p", str(f))
-        files[f.name] = f
-        items.append({"file": f.name, "title": f"Тестовый момент {i + 1}", "hook": "Смотри до конца!",
-                      "description": "Тестовое описание клипа.", "tags": ["тест", "клипы"], "timecode": "00:01:00",
-                      "upload_text": f"Тестовый момент {i + 1}\n\nТестовое описание клипа.\n\nИсточник: {p.get('url')}\n\n#тест #клипы",
-                      "duration": 4.0})
-    return {"files": files, "clips": items}
+    await asyncio.sleep(DELAY)
+    f = out / f"clip_{i:02d}.mp4"
+    await montage.run("ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=1080x1920:r=30:d=4",
+                      "-f", "lavfi", "-i", "sine=f=440:d=4", "-shortest", "-pix_fmt", "yuv420p", str(f))
+    return {"file": f.name, "path": str(f), "title": f"Тестовый момент {i + 1}", "hook": "Смотри до конца!",
+            "description": "Тестовое описание клипа.", "tags": ["тест", "клипы"], "timecode": "00:01:00",
+            "upload_text": f"Тестовый момент {i + 1}\n\nТестовое описание клипа.\n\nИсточник: {url}\n\n#тест #клипы",
+            "duration": 4.0, "recipe": {"stream": {"url": url}, "start": 100.0 * (i + 1), "end": 100.0 * (i + 1) + 40, "style": style or {}}}
+
+
+async def clips(p: dict[str, Any], progress) -> dict[str, Any]:
+    """Тестовая нарезка: короткие клипы с текстами, как у настоящего Clipmaker."""
+    n = min(3, int(p.get("clips", 2)))
+    for i in range(n):
+        progress(f"монтирую клип {i + 1} из {n}")
+        progress.part(await _fake_clip(i, p.get("url")))
+    return {"count": n, "notes": [p["wish"]] if p.get("wish") else [], "unsupported": [],
+            "reserve": [{"stream": {"url": p.get("url")}, "start": 900.0, "end": 940.0, "style": {}}]}
+
+
+async def clip_edit(p: dict[str, Any], progress) -> dict[str, Any]:
+    if p.get("another") and not p.get("reserve"):
+        return {"notes": [], "unsupported": [], "used_reserve": None, "none": "none"}
+    progress.part(await _fake_clip(0, p["recipe"]["stream"]["url"], {"edited": True}))
+    return {"notes": ["учёл: " + p.get("request", "")], "unsupported": [], "used_reserve": 0 if p.get("another") else None, "none": None}
 
 
 STEPS["clips"] = clips
+STEPS["clip_edit"] = clip_edit
