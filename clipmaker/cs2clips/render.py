@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import subprocess
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -498,7 +499,7 @@ def _cut_graph(cfg: Config, pieces: list[tuple[float, float]], speed: float) -> 
     """Цепочки, которые вырезают пустоту: [0:v]→[vc] и [0:a]→[ac]. Резы по границам кадров, звук по сэмплам."""
     fps = cfg.fps
     keep = "+".join(f"gte(t,{a - 0.004:.4f})*lt(t,{b - 0.004:.4f})" for a, b in pieces)
-    video = f"[0:v]fps={fps}:start_time=0,select='{keep}',setpts=N/({fps}*{speed:.4f})/TB[vc]"
+    video = f"[0:v]fps={fps}:start_time=0,select='{keep}',setpts=N/({fps}*{speed:.4f})/TB,fps={fps}[vc]"
     n = len(pieces)
     base = "aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo"
     parts = [f"[0:a]{base}" + (f",asplit={n}" if n > 1 else "") + "".join(f"[x{i}]" for i in range(n))]
@@ -633,8 +634,8 @@ def _encode(
         str(tmp),
     ]
     try:
-        run(cmd(gpu), cwd=cwd, timeout=int(duration * 15 + 240))
-    except RuntimeError:
+        run(cmd(gpu), cwd=cwd, timeout=int(duration * 4 + 90) if gpu else int(duration * 15 + 240))
+    except (RuntimeError, subprocess.TimeoutExpired):
         if not gpu:
             raise
         _NVENC = False  # кончились сеансы кодировщика видеокарты — дальше процессором
@@ -720,7 +721,8 @@ def render(
         )
         if pieces:
             cut_v, cut_a = _cut_graph(cfg, pieces, speed)
-            graph = cut_v + ";" + graph.replace("[0:v]", "[vc]")
+            # Кадры уже ровные: второй fps в ветках раскладки на ffmpeg 4.4 зависает намертво (проверено 30.11)
+            graph = cut_v + ";" + graph.replace("[0:v]", "[vc]").replace(f"]fps={cfg.fps},", "]")
         post = "[base]"
         if cfg.style_frame and mode == "pad_blur":
             graph += f";[base]{_frame_filter(cfg, src_w, src_h)}[framed]"
@@ -759,7 +761,7 @@ def render(
                 _encode(cfg, inputs, graph + ";" + audio, out, duration, cwd)
             log(f"готово: {out} ({media_duration(out):.1f} c)")
             return out
-        except RuntimeError as exc:
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
             errors.append(f"{name}: {exc}")
             warn(f"рендер '{name}' не удался, пробую упрощённый вариант")
 
