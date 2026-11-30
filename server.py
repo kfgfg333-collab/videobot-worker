@@ -45,6 +45,22 @@ KEEP_SEC = 2 * 3600
 # Шаги Студии занимают всю видеокарту — идут строго по одному и не вместе с нарезками.
 CLIPS_PARALLEL = int(os.environ.get("CLIPS_PARALLEL", "2"))
 LIGHT_STEPS = {"noop"}
+# Поэтапный запуск (start.sh): часть готова, когда появился файл READY_DIR/<часть>. Папки нет — машина поднята
+# целиком (или это тест), ничего не ждём.
+READY_DIR = Path(os.environ.get("READY_DIR", "/workspace/ready"))
+NEEDS = {"script": "script", "clips": "clips", "hero": "studio", "keyframes": "studio", "render": "studio"}
+
+
+def part_state(step: str) -> str:
+    """ready / waiting / failed — готова ли часть машины, нужная шагу."""
+    part = NEEDS.get(step)
+    if part is None or not READY_DIR.is_dir() or (READY_DIR / part).exists():
+        return "ready"
+    return "failed" if (READY_DIR / f"{part}.failed").exists() else "waiting"
+
+
+def broken_parts() -> list[str]:
+    return sorted(f.stem for f in READY_DIR.glob("*.failed")) if READY_DIR.is_dir() else []
 
 
 @dataclass
@@ -144,7 +160,7 @@ class Server:
         return web.json_response({"ok": True, "queue": len(queued), "running": len(running),
                                   "running_clips": sum(1 for t in running if t.step == "clips"),
                                   "running_studio": sum(1 for t in running if t.step not in ("clips", *LIGHT_STEPS)),
-                                  "clips_parallel": CLIPS_PARALLEL})
+                                  "clips_parallel": CLIPS_PARALLEL, "broken": broken_parts()})
 
     def _can_start(self, t: Task, running: list[Task]) -> bool:
         if t.step in LIGHT_STEPS:
@@ -162,6 +178,13 @@ class Server:
             waiting = sorted((t for t in self.tasks.values() if t.state == "queued"), key=lambda t: t.created)
             blocked = False  # ждущий шаг Студии: нарезки после него не обгоняют его
             for t in waiting:
+                state = part_state(t.step)
+                if state == "failed":
+                    t.state, t.error, t.finished = "failed", "Машина не смогла подготовить модели", time.time()
+                    continue
+                if state == "waiting":  # ещё качаются модели: ждём бесплатно и никого не задерживаем
+                    t.progress = "сервер докачивает модели"
+                    continue
                 if blocked and t.step == "clips":
                     continue
                 if self._can_start(t, running):

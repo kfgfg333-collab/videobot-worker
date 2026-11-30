@@ -1,7 +1,7 @@
 """Пошаговый сценарист на локальной модели (Ollama).
 
 Одна просьба «придумай сюжет, картинки и строгий JSON сразу» даёт слабый текст. Здесь — как у живого автора:
-факты → несколько разных сюжетов → выбор лучшего → текст в нескольких вариантах → проверка кодом и редактором →
+жанр → несколько разных сюжетов → выбор лучшего → текст в нескольких вариантах → проверка кодом и редактором →
 и только потом описания картинок. Текст пишется обычными строками, без JSON.
 """
 from __future__ import annotations
@@ -11,11 +11,11 @@ import logging
 import os
 import re
 import urllib.error
-import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
 import llm
+from genres import GENRES, examples_text
 
 log = logging.getLogger(__name__)
 IDEAS = int(os.environ.get("WRITER_IDEAS", "6"))
@@ -24,24 +24,6 @@ THINK = os.environ.get("WRITER_THINK", "0") == "1"
 
 AUTHOR = ("Ты опытный русский сценарист коротких роликов. Пишешь простыми живыми фразами, как рассказывают историю другу. "
           "Любишь конкретику: предметы, поступки, причины. Не любишь пафос, афоризмы и красивые пустые слова.")
-
-EXAMPLES = """Примеры хорошего текста (учись манере, сюжеты не копируй):
-
-Тема «старый почтальон»:
-1. Десять лет почтальон носил письма в дом, где давно никто не жил.
-2. Соседи смеялись, а он каждое утро опускал конверт в ржавый ящик.
-3. Однажды ящик оказался пуст, и на крыльце сидела девочка с рюкзаком.
-4. Она достала пачку его писем и спросила, кто такая Вера.
-5. Почтальон снял фуражку: так звали жену, которая ждала его с войны.
-6. Девочка показала паспорт бабушки. Вера прожила долго и письма сохранила все.
-
-Тема «почему кошки мурлыкают»:
-1. Кошка мурлычет, даже когда ей больно, и вот почему.
-2. Мышцы гортани дрожат примерно двадцать пять раз в секунду.
-3. Такую же частоту врачи применяют, чтобы быстрее срастались кости.
-4. Поэтому раненая кошка забивается в угол и мурлычет часами.
-5. Котёнок начинает мурчать на второй день: так мать находит его вслепую.
-6. Так что у вас на коленях сидит маленький прибор для физиотерапии."""
 
 BAD = [
     (re.compile(r"\bне\b[^.!?]{1,40}[—–-]\s*(а\s|он|она|это)", re.I), "оборот «не X — а Y»"),
@@ -122,60 +104,28 @@ def retry(fn: Callable[[], Any], attempts: int = 3) -> Any:
     raise ValueError(f"модель не справилась: {last}")
 
 
-def _wiki_api(**params: Any) -> dict:
-    q = urllib.parse.urlencode({"action": "query", "format": "json", **params})
-    req = urllib.request.Request("https://ru.wikipedia.org/w/api.php?" + q, headers={"User-Agent": "script-worker/1.0"})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return json.loads(r.read()).get("query", {})
-
-
-def wiki(brief: str, query: str, limit: int = 3500) -> str:
-    """Выдержка из русской Википедии, чтобы модель не выдумывала факты. Нет подходящей статьи — пусто."""
-    try:
-        seen: dict[str, str] = {}
-        for q in dict.fromkeys((query, brief)):
-            for h in _wiki_api(list="search", srsearch=q, srlimit=5).get("search", []):
-                seen.setdefault(h["title"], re.sub(r"<[^>]+>|&\w+;", "", h.get("snippet", "")))
-        titles = list(seen)[:8]
-        if not titles:
-            return ""
-        listed = "\n".join(f"{i}. {t}: {seen[t][:150]}" for i, t in enumerate(titles, 1))
-        pick = int(json.loads(ask(
-            f"Тема ролика: «{brief}». Статьи энциклопедии:\n{listed}\n\nКакая статья прямо отвечает на тему? Название-тёзка "
-            "(сериал, фильм, песня, другой предмет) не подходит. Если подходящей нет, верни 0. "
-            'Верни JSON {"reason": "одно предложение", "best": номер}.', 0.1, 400, as_json=True))["best"])
-        if not 1 <= pick <= len(titles):
-            return ""
-        pages = _wiki_api(prop="extracts", explaintext=1, titles=titles[pick - 1])["pages"]
-        page = next(iter(pages.values()))
-        words = {x[:5] for x in re.findall(r"\w{5,}", f"{brief} {query}".lower())}
-        paras = [p for p in re.sub(r"\n{2,}", "\n", page.get("extract", "")).split("\n") if len(p) > 80]
-        # Начало статьи + абзацы, где больше слов из темы
-        paras = paras[:2] + sorted(paras[2:], key=lambda p: -sum(x in p.lower() for x in words))
-        return f"{page['title']}:\n" + "\n".join(paras)[:limit]
-    except Exception as e:  # noqa: BLE001
-        log.warning("Википедия недоступна: %r", e)
-        return ""
-
-
 def write_script(brief: str, n: int, progress: Callable[[str], None], storyboard_format: str,
-                 validate: Callable[[Any], None]) -> dict[str, Any]:
-    progress("разбираюсь в теме")
-    kind = retry(lambda: json.loads(ask(
-        f"Тема ролика: «{brief}». Верни JSON {{\"kind\": \"facts\" или \"story\", \"search\": \"2–4 слова для поиска в энциклопедии\"}}. "
-        "facts — если зритель ждёт правду (почему, как устроено, история, наука), story — если это выдуманная история.",
-        0.1, 120, as_json=True)))
-    facts = wiki(brief, str(kind.get("search") or brief)) if kind.get("kind") == "facts" else ""
-    rule = (f"Опирайся на эти факты, относящиеся к теме, ничего не выдумывай и от темы не уходи:\n{facts}\n" if facts else
-            "Если нужны факты, бери только общеизвестные.\n" if kind.get("kind") == "facts" else "")
+                 validate: Callable[[Any], None], genre: str = "") -> dict[str, Any]:
+    if genre not in GENRES:
+        progress("выбираю жанр")
+        listed_g = ", ".join(f"{k} ({g['title']})" for k, g in GENRES.items())
+        try:
+            genre = json.loads(ask(
+                f"Тема ролика: «{brief}». Какой жанр сделает ролик интереснее всего? Выбери один: {listed_g}. Если тема — вопрос "
+                'или про устройство мира, выбирай facts. Верни JSON {"genre": "ключ"}.', 0.2, 60, as_json=True)).get("genre", "")
+        except Exception as e:  # noqa: BLE001 — жанр не повод ронять сценарий
+            log.warning("Жанр не выбран: %s", e)
+        if genre not in GENRES:
+            genre = "twist"
+    guide = GENRES[genre]["guide"]
+    rule = f"Жанр: {GENRES[genre]['title']}. {guide}\n"
 
     progress("придумываю сюжеты")
-    what = ("подачи фактов: с какого удивительного факта начать, как он объясняется, чем закончить"
-            if kind.get("kind") == "facts" else
-            "сюжетов: чего хочет герой, что мешает, что он делает, какой неожиданный, но логичный финал. "
+    what = ("подачи: с какого удивительного факта начать, как он объясняется, чем закончить" if genre == "facts" else
+            "сюжетов: кто герой и чего хочет, что мешает, что он делает, какой неожиданный, но логичный финал. "
             "Финал должен объяснять загадку из начала")
     ideas = retry(lambda: parse_lines(ask(
-        f"Тема ролика: «{brief}».\n{rule}Придумай {IDEAS} совсем разных {what}. Без магии, снов и пафоса, если их нет в теме. "
+        f"Тема ролика: «{brief}».\n{rule}Придумай {IDEAS} совсем разных {what}. Не предлагай сны, «всё было игрой» и пафос. "
         f"Каждый вариант — 2–3 предложения одной строкой. Формат: «1. ...» … «{IDEAS}. ...».", 1.0, 1600), IDEAS))
     listed = "\n".join(f"{i}. {t}" for i, t in enumerate(ideas, 1))
 
@@ -203,7 +153,7 @@ def write_script(brief: str, n: int, progress: Callable[[str], None], storyboard
 
     def draft() -> list[str]:
         return parse_lines(ask(
-            f"{EXAMPLES}\n\nТеперь твоя тема: «{brief}».\nЗамысел: {idea}\n{rule}"
+            f"{examples_text(genre)}\n\nТеперь твоя тема: «{brief}».\nЗамысел: {idea}\n{rule}"
             f"Напиши текст рассказчика: ровно {n} строк «1. ...» … «{n}. ...», в каждой 10–13 слов.\n"
             "Строка 1 сразу показывает странное событие или факт. Каждая следующая вытекает из прошлой. Последняя даёт разгадку "
             "или поворот. Пиши полными предложениями, в каждом кто-то что-то делает. Только строки, без пояснений.", 0.8, 700), n)
@@ -260,5 +210,5 @@ def write_script(brief: str, n: int, progress: Callable[[str], None], storyboard
         return d
 
     result = retry(board)
-    result["_writer"] = {"kind": kind.get("kind"), "ideas": ideas, "best": best + 1, "drafts": drafts}
+    result["_writer"] = {"genre": genre, "ideas": ideas, "best": best + 1, "drafts": drafts}
     return result

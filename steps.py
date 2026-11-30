@@ -163,7 +163,8 @@ async def step_script(p: dict[str, Any], progress: Progress) -> dict[str, Any]:
     if ours and WRITER:
         try:
             llm.unload()
-            script = await asyncio.to_thread(writer.write_script, p["brief"], n, progress, fmt, check)
+            script = await asyncio.to_thread(writer.write_script, p["brief"], n, progress, fmt, check,
+                                             p.get("genre") or "")
         except Exception as e:  # noqa: BLE001 — есть запасной способ
             log.warning("Пошаговый сценарист не справился, пишу одним запросом: %s", e)
         finally:

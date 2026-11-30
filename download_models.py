@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from huggingface_hub import hf_hub_download, snapshot_download
@@ -24,29 +25,40 @@ FILES = [
 ]
 
 
+PARALLEL = int(os.environ.get("DOWNLOAD_PARALLEL", "4"))  # один поток HuggingFace не занимает весь канал
+
+
+def fetch(repo: str, path: str, folder: str) -> None:
+    name = Path(path).name
+    dest = COMFY / "models" / folder / name
+    if dest.exists() and dest.stat().st_size > 0:
+        print(f"✓ {name}", flush=True)
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    print(f"↓ {repo}/{path}", flush=True)
+    # Качаем сразу в папку рядом и переносим: без второй копии в кэше HF (модели — десятки ГБ).
+    # Папка у каждого файла своя: файлы качаются одновременно.
+    tmp = dest.parent / f".dl_{name}"
+    src = hf_hub_download(repo, path, local_dir=tmp)
+    shutil.move(src, dest)
+    shutil.rmtree(tmp, ignore_errors=True)
+    print(f"✓ {name}", flush=True)
+
+
+def fetch_llm(llm: str) -> None:
+    print(f"↓ {llm}", flush=True)
+    snapshot_download(llm, allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "*.jinja"])
+    print(f"✓ {llm}", flush=True)
+
+
 def main() -> None:
     only = set(sys.argv[1:])  # можно ограничить: python download_models.py wan2.2
-    for repo, path, folder in FILES:
-        name = Path(path).name
-        if only and not any(o in name for o in only):
-            continue
-        dest = COMFY / "models" / folder / name
-        if dest.exists() and dest.stat().st_size > 0:
-            print(f"✓ {name}")
-            continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        print(f"↓ {repo}/{path}", flush=True)
-        # Качаем сразу в папку рядом и переносим: без второй копии в кэше HF (модели — десятки ГБ)
-        tmp = dest.parent / ".dl"
-        src = hf_hub_download(repo, path, local_dir=tmp)
-        shutil.move(src, dest)
-        shutil.rmtree(tmp, ignore_errors=True)
-        print(f"✓ {name}", flush=True)
-    llm = os.environ.get("LLM_MODEL", "Qwen/Qwen3-VL-8B-Instruct")
-    if not only or "llm" in only:
-        print(f"↓ {llm}", flush=True)
-        snapshot_download(llm, allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "*.jinja"])
-        print(f"✓ {llm}", flush=True)
+    with ThreadPoolExecutor(PARALLEL) as ex:
+        jobs = [ex.submit(fetch, *f) for f in FILES if not only or any(o in Path(f[1]).name for o in only)]
+        if not only or "llm" in only:
+            jobs.append(ex.submit(fetch_llm, os.environ.get("LLM_MODEL", "Qwen/Qwen3-VL-8B-Instruct")))
+        for j in jobs:
+            j.result()
 
 
 if __name__ == "__main__":

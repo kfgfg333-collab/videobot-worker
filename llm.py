@@ -92,6 +92,9 @@ def script_json(prompt: str, system: str, validate, temperature: float) -> Any:
     try:
         return chat_json(prompt, system=system, validate=validate, temperature=temperature, chat_fn=chat_big)
     except Exception as e:  # noqa: BLE001 — сценарий важнее модели
+        ready = os.environ.get("READY_DIR", "/workspace/ready")
+        if os.path.isdir(ready) and not os.path.exists(os.path.join(ready, "studio")):
+            raise  # Qwen3-VL ещё качается в фоне — второй раз тянуть 17 ГБ и мешать установке нельзя
         log.warning("Большая модель не справилась (%s), беру %s", e, LLM_MODEL)
         return chat_json(prompt, system=system, validate=validate, temperature=temperature)
 
