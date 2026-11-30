@@ -13,6 +13,15 @@ case "$PART" in
     ;;
 
   clips)
+    # Музыка и модели голосов/лиц: бот передаёт только код, тяжёлое докачиваем сами
+    if [ ! -d "$CLIPMAKER_DIR/assets/music" ] || [ ! -d "$CLIPMAKER_DIR/models/speaker" ]; then
+      curl -fL -sS --connect-timeout 15 --max-time 900 --speed-limit 50000 --speed-time 60 --retry 3 "$WORKER_BUNDLE_URL" -o "$WS/full.tgz"
+      rm -rf "$WS/full" && mkdir -p "$WS/full" && tar -xzf "$WS/full.tgz" -C "$WS/full"
+      SRC=$(dirname "$(find "$WS/full" -maxdepth 3 -name start.sh | head -1)")/clipmaker
+      mkdir -p "$CLIPMAKER_DIR/assets" "$CLIPMAKER_DIR/models"
+      cp -r "$SRC/assets/." "$CLIPMAKER_DIR/assets/" && cp -r "$SRC/models/." "$CLIPMAKER_DIR/models/"
+      rm -rf "$WS/full" "$WS/full.tgz"
+    fi
     [ -x "$HOME/.deno/bin/deno" ] || (curl -fsSL https://deno.land/install.sh | sh -s -- -y >/dev/null)
     pipi -r "$CLIPMAKER_DIR/requirements.txt"
     # Whisper скачиваем заранее, один раз — иначе нарезка начнёт качать его параллельно из многих потоков
