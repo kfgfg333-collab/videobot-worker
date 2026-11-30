@@ -104,6 +104,7 @@ def load_model(cfg: Config):
                 # Больше 8 потоков только мешает: на сервере со 128 ядрами 127 потоков
                 # замедляли распознавание в 4.7 раза (замер 28.11.2026).
                 cpu_threads=max(2, min(8, (os.cpu_count() or 4) - 1)),
+                num_workers=max(1, int(os.environ.get("CS2CLIPS_WHISPER_WORKERS", "1"))),
             )
             _warmup(model)
             _MODEL = model

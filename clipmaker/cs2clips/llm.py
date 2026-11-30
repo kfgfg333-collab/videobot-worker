@@ -512,6 +512,9 @@ def polish(cfg: Config, plans: list[ClipPlan], transcripts: dict[int, list[Segme
 
     with ThreadPoolExecutor(max(1, int(os.environ.get("CS2CLIPS_LLM_PARALLEL", "1")))) as ex:
         list(ex.map(one, plans))
+    for plan in plans:
+        if plan.title in TITLES.values() and len(plan.hook) <= 80:
+            plan.title = plan.hook  # «Момент со стрима» — не название
     seen: set[str] = set()
     for plan in plans:  # одинаковых подводок в одном заказе не бывает
         if plan.hook.lower() in seen:

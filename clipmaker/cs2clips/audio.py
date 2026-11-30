@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -174,22 +175,26 @@ def speech_profile(path: Path, cache: Path | None = None, chunk_sec: int = 300) 
                             stderr=subprocess.DEVNULL)
     assert proc.stdout is not None
     per_sec: list[float] = []
+
+    def one(raw: bytes) -> list[float]:
+        """Доля речи по секундам куска. Секунды ровные: 31,25 окна на секунду, без накопления сдвига."""
+        data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        seconds = max(1, int(np.ceil(data.size / sr)))
+        data = np.pad(data, (0, (-data.size) % win))
+        probs = np.asarray(model(data)).reshape(-1)
+        idx = np.minimum((np.arange(probs.size) * win) // sr, seconds - 1)
+        return (np.bincount(idx, probs, seconds) / np.maximum(1, np.bincount(idx, minlength=seconds))).tolist()
+
+    # Модель однопоточная, а кусков много: считаем сразу на нескольких ядрах
+    from concurrent.futures import ThreadPoolExecutor
+
     try:
-        while True:
-            raw = proc.stdout.read(sr * chunk_sec * 2)
-            if not raw:
-                break
-            data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-            pad = (-data.size) % win
-            if pad:
-                data = np.pad(data, (0, pad))
-            probs = np.asarray(model(data)).reshape(-1)
-            frames_per_sec = sr // win  # 31 окно ≈ 1 с
-            usable = (probs.size // frames_per_sec) * frames_per_sec
-            if usable:
-                per_sec.extend(probs[:usable].reshape(-1, frames_per_sec).mean(axis=1).tolist())
-            if probs.size > usable:
-                per_sec.append(float(probs[usable:].mean()))
+        with ThreadPoolExecutor(max(1, min(8, (os.cpu_count() or 4) - 1))) as ex:
+            jobs = []
+            while raw := proc.stdout.read(sr * chunk_sec * 2):
+                jobs.append(ex.submit(one, raw))
+            for job in jobs:
+                per_sec.extend(job.result())
     finally:
         proc.stdout.close()
         proc.wait(timeout=60)

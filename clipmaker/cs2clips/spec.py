@@ -320,6 +320,15 @@ def parse_edit(cfg: Config, request: str, recipe: dict[str, Any], phrases: list[
             "summary": describe({**{k: v for k, v in edit.items() if k not in ("new_moment", "moment_query")}, **style})}
 
 
+_OTHER = re.compile(r"(друг(?:ой|ую|ое|ие)\s+(?:момент|кусок|отрывок|фрагмент|сцен)|(?:найди|выбери|возьми|поменяй|замени)\s+(?:мне\s+)?"
+                    r"(?:другой\s+)?(?:момент|кусок|отрывок|фрагмент|сцен))", re.I)
+
+
+def wants_other(request: str) -> bool:
+    """Просят другой момент вместо этого клипа — понятно и без модели."""
+    return bool(_OTHER.search(request))
+
+
 # ---------------------------------------------------------------- мат
 _BAD = re.compile(
     r"пизд|муда[кч]|пид[оа]р|гандон|залуп|долбоеб|"

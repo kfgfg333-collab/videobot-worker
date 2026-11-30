@@ -26,6 +26,7 @@ from .state import State
 from .transcribe import (
     Segment,
     detect_language,
+    load_model,
     Word,
     ngrams,
     promo_score,
@@ -123,19 +124,28 @@ def _transcribe_all(cfg: Config, audio_path: Path, speech, span: float, base: fl
         t = float(lo + int(speech[lo:hi].argmin())) if hi <= len(speech) else t + 175
         cuts.append(t)
     cuts.append(span)
-    out: list[Segment] = []
-    for n, (a, b) in enumerate(zip(cuts, cuts[1:]), 1):
-        log(f"этап: слушаю речь, {n * 100 // (len(cuts) - 1)}%")
-        if float((speech[int(a):int(b)] > 0.5).mean() if int(b) > int(a) else 0) < 0.05:
-            continue
-        wav = work / "all.wav"
+    parts = [(a, b) for a, b in zip(cuts, cuts[1:])
+             if float((speech[int(a):int(b)] > 0.5).mean() if int(b) > int(a) else 0) >= 0.05]
+    done = [0]
+
+    def one(part: tuple[float, float]) -> list[Segment]:
+        a, b = part
+        wav = work / f"all_{int(a):05d}.wav"
         try:
             audio_mod.cut_wav(audio_path, a, b, wav)
-            out += transcribe_window(cfg, wav, offset=base + a)
+            return transcribe_window(cfg, wav, offset=base + a)
         except Exception as exc:  # noqa: BLE001
             warn(f"кусок {a:.0f}–{b:.0f}: распознавание не удалось ({type(exc).__name__}: {exc})")
+            return []
         finally:
             wav.unlink(missing_ok=True)
+            done[0] += 1
+            log(f"этап: слушаю речь, {done[0] * 100 // len(parts)}%")
+
+    load_model(cfg)
+    # Видеокарта ждёт процессор: два куска сразу загружают её плотнее
+    with ThreadPoolExecutor(max(1, int(os.environ.get("CS2CLIPS_WHISPER_WORKERS", "1")))) as ex:
+        out = [s for segs in ex.map(one, parts) for s in segs]
     out.sort(key=lambda s: s.start)
     log(f"распознано всё видео: {len(out)} фраз")
     return out
@@ -551,6 +561,12 @@ def process_stream(
             continue
         if state.used_window(stream.video_id, cand.start, cand.end):
             continue
+        said = pace_mod.build(_relative_words(transcripts.get(cand.index, []), cand.start, cand.end),
+                              cand.end - cand.start, "tight").duration
+        words_n = sum(len(s.words) for s in _inside(transcripts.get(cand.index, []), cand.start, cand.end))
+        if os.environ.get("CS2CLIPS_FULL_SCAN") and (words_n < 30 or said < min(14.0, cfg.min_len * 0.5)):
+            log(f"момент {cand.start:.0f}: мало живой речи ({words_n} слов, {said:.0f} c) — пропуск")
+            continue
         recipe = make_recipe(cfg, stream, plan, transcripts, features, bounds_sources.get(cand.index, "heuristic"))
         recipe["style"] = dict(style or {})
         eligible.append(recipe)
@@ -912,6 +928,9 @@ def edit_recipe(cfg: Config, recipe: dict, request: str) -> tuple[dict, dict]:
     inside = [s for s in segs if s.end > recipe["start"] and s.start < recipe["end"]]
     phrases = [(i, s.start, s.end, s.text) for i, s in enumerate(inside)]
     got = spec_mod.parse_edit(cfg, request, recipe, phrases)
+    if spec_mod.wants_other(request) and not got["edit"].get("new_moment"):
+        got["edit"] = {"new_moment": True, "moment_query": request.strip()[:200]}
+        got["unsupported"] = ""
     return apply_edit(recipe, got, inside), {
         "summary": got["summary"], "unsupported": got["unsupported"],
         "new_moment": bool(got["edit"].get("new_moment")), "moment_query": got["edit"].get("moment_query", ""),

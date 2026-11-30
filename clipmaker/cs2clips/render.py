@@ -444,7 +444,7 @@ def _audio_graph(
         )
     fade_out = max(0.0, duration - 0.35)
     parts.append(
-        f"{label}{loud},aresample=48000,alimiter=limit=0.95,"
+        f"{label}{loud},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,alimiter=limit=0.95,"
         f"afade=t=out:st={fade_out:.3f}:d=0.35[a]"
     )
     return ";".join(parts)
