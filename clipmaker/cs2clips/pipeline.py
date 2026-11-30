@@ -805,8 +805,8 @@ def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str]
     if src_dur - duration * cfg.speed > 0.5:
         log(f"вырезано пустоты: {src_dur - duration * cfg.speed:.1f} c, осталось {duration:.1f} c")
     if shots:
-        shots = [director.Shot(tm.at(s.start), tm.at(s.end), s.cx, s.cy, s.height) for s in shots]
-        shots = [s for s in shots if s.end - s.start > 0.02] or None
+        shots = director.align([director.Shot(tm.at(s.start), tm.at(s.end), s.cx, s.cy, s.height) for s in shots],
+                               [tm.at(a) for a, _ in tm.pieces[1:]], [tm.at(c) for c in scene_cuts]) or None
     words = tm.words(_fix_words(words, recipe.get("replace") or []))
     mute = [(max(0.0, w.start - 0.04), w.end + 0.04) for w in words if spec_mod.is_bad(w.text)] if cfg.censor else []
 

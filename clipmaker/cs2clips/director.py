@@ -242,3 +242,16 @@ def _fit(s: Shot, src_w: int, src_h: int, aspect: float) -> tuple[float, float, 
     h = min(s.height, src_h, src_w / aspect)
     w = h * aspect
     return (float(np.clip(s.cx, w / 2, src_w - w / 2)), float(np.clip(s.cy, h / 2, src_h - h / 2)), float(h))
+
+
+def align(shots: list[Shot], joints: list[float], cuts: list[float]) -> list[Shot]:
+    """Переключение на говорящего рядом со стыком вырезанной паузы — ровно на стык: два скачка подряд режут глаз."""
+    shots = [s for s in shots if s.end - s.start > 0.02]
+    for a, b in zip(shots, shots[1:]):
+        t = a.end
+        if any(abs(t - c) < 0.02 for c in cuts):
+            continue  # настоящая склейка исходника: двигать нельзя
+        near = [j for j in joints + cuts if abs(j - t) < 0.25]
+        if near:
+            a.end = b.start = min(near, key=lambda j: abs(j - t))
+    return [s for s in shots if s.end - s.start > 0.02]
