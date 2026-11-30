@@ -68,11 +68,24 @@ def _try_llm_bounds(
         or isinstance(end_idx, bool)
     ):
         return None
-    if not (0 <= start_idx <= peak_idx <= end_idx < len(segs)):
+    start_idx, end_idx = max(0, start_idx), min(len(segs) - 1, end_idx)
+    if start_idx > end_idx:
         return None
-    start = segs[start_idx].start
-    end = segs[end_idx].end
-    if not (cfg.min_len <= (end - start) <= cfg.max_len):
+    # Модель часто берёт верный эпизод, но короче или длиннее нужного — подгоняем по фразам
+    while segs[end_idx].end - segs[start_idx].start > cfg.max_len and end_idx > start_idx:
+        if start_idx < peak_idx and segs[end_idx].end - segs[peak_idx].start < cfg.max_len * 0.5:
+            start_idx += 1
+        else:
+            end_idx -= 1
+    while segs[end_idx].end - segs[start_idx].start < cfg.min_len and (start_idx > 0 or end_idx < len(segs) - 1):
+        gap_before = segs[start_idx].start - segs[start_idx - 1].end if start_idx > 0 else 1e9
+        gap_after = segs[end_idx + 1].start - segs[end_idx].end if end_idx < len(segs) - 1 else 1e9
+        if gap_before <= gap_after:
+            start_idx -= 1
+        else:
+            end_idx += 1
+    start, end = segs[start_idx].start, segs[end_idx].end
+    if not (cfg.min_len * 0.8 <= (end - start) <= cfg.max_len):
         return None
     return start, end
 

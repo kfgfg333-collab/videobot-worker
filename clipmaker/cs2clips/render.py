@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -463,20 +465,15 @@ def _integrated_lufs(
         cmd += ["-ss", f"{start:.3f}"]
     if length:
         cmd += ["-t", f"{length:.3f}"]
-    cmd += ["-i", str(path), "-vn", "-af", "ebur128=framelog=quiet", "-f", "null", "-"]
+    cmd += ["-i", str(path), "-vn", "-af", "ebur128=framelog=verbose", "-f", "null", "-"]
     proc = run(cmd, check=False, timeout=180)
     value = None
-    tail = (proc.stderr or "").split("Integrated loudness:")[-1]
-    for line in tail.splitlines():
-        line = line.strip()
-        if line.startswith("I:"):
-            try:
-                value = float(line.split()[1])
-            except (IndexError, ValueError):
-                value = None
-            break
-    if value is not None and value < -70:
-        value = None  # тишина
+    # Итог — после последнего «Integrated loudness»; раньше по тексту идут мгновенные значения
+    found = re.findall(r"Integrated loudness:\s*I:\s*(-?\d+(?:\.\d+)?) LUFS", proc.stderr or "")
+    if found:
+        value = float(found[-1])
+    if value is not None and not -70 < value < -0.5:
+        value = None  # тишина или измерить не вышло
     _LUFS_CACHE[key] = value
     return value
 
@@ -514,6 +511,8 @@ def _cut_graph(cfg: Config, pieces: list[tuple[float, float]], speed: float) -> 
 
 
 _NVENC: bool | None = None
+# Скачивать можно сразу несколько клипов (упирается в сеть), а кодировать — не больше двух разом
+_RENDER_SLOTS = threading.Semaphore(2)
 
 
 def nvenc() -> bool:
@@ -532,7 +531,7 @@ def nvenc() -> bool:
 
 def _video_codec(cfg: Config, duration: float, gpu: bool) -> list[str]:
     # Потолок битрейта: готовый клип сразу влезает в 45 МБ Telegram, второй раз пережимать не нужно
-    cap = int(max(1200, min(9000, 44 * 8 * 1024 / max(1.0, duration) * 0.92 - 200)))
+    cap = int(max(1200, min(6500, 44 * 8 * 1024 / max(1.0, duration) * 0.92 - 200)))
     limit = ["-maxrate", f"{cap}k", "-bufsize", f"{cap}k"]
     if gpu:
         return ["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", str(cfg.crf + 2), "-b:v", "0",
@@ -756,7 +755,8 @@ def render(
         audio = _prep_audio(cfg, audio, pieces, speed, mute)
         log(f"рендер ({name}): {out.name}")
         try:
-            _encode(cfg, inputs, graph + ";" + audio, out, duration, cwd)
+            with _RENDER_SLOTS:
+                _encode(cfg, inputs, graph + ";" + audio, out, duration, cwd)
             log(f"готово: {out} ({media_duration(out):.1f} c)")
             return out
         except RuntimeError as exc:

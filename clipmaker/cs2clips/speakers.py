@@ -515,7 +515,13 @@ def _resolve_streamer_by_lip(
             chunks = split_map.get(cand_idx) or orig_segs
             if chunks and not (video_paths and cand_idx in video_paths) and stream_url and tmp_dir:
                 lo = min([offset, *(s.start for s in chunks)])
-                jobs[cand_idx] = (lo, max(lo + 5.0, *(s.end for s in chunks)))
+                # 80 секунд хватает, чтобы понять, чей рот двигается; весь кусок качался минуту-две
+                hi = max(lo + 5.0, *(s.end for s in chunks))
+                if hi - lo > 80:
+                    starts = [s.start for s in chunks]
+                    lo = max(starts, key=lambda t: sum(min(s.end, t + 80) - s.start for s in chunks if t <= s.start < t + 80))
+                    lo, hi = lo, min(hi, lo + 80)
+                jobs[cand_idx] = (lo, hi)
         downloaded: dict[int, Path | None] = {}
         if jobs:
             from concurrent.futures import ThreadPoolExecutor

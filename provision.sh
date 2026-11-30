@@ -10,6 +10,9 @@ pipi() { flock /tmp/pip.lock pip install -q "$@"; }
 case "$PART" in
   script)
     OLLAMA_HOST=127.0.0.1:11435 ollama pull "$CLIPS_LLM"
+    # Прогрев: первый запуск модели на новой машине собирает ядра CUDA полторы минуты — пусть это будет не в заказе клиента
+    CTX=$(python -c "import yaml;print(yaml.safe_load(open('$CLIPMAKER_DIR/config.server.yaml'))['llm']['ctx'])")
+    (curl -sS --max-time 400 http://127.0.0.1:11435/api/generate -d "{\"model\":\"$CLIPS_LLM\",\"prompt\":\"Привет\",\"stream\":false,\"think\":false,\"keep_alive\":\"10m\",\"options\":{\"num_predict\":4,\"num_ctx\":$CTX,\"num_gpu\":99}}" >/dev/null 2>&1 || true) &
     ;;
 
   clips)

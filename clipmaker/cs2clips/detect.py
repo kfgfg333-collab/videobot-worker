@@ -20,6 +20,8 @@ class Candidate:
     chat_score: float
     speech: float = 1.0
     heat: float = 0.0
+    why: str = ""
+    by_text: bool = False  # найден по смыслу, а не по громкости
     index: int = -1
 
     @property

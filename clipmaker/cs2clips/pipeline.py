@@ -112,6 +112,78 @@ def _guess_language(cfg: Config, audio_path: Path, candidates: list[Candidate], 
     return lang
 
 
+def _transcribe_all(cfg: Config, audio_path: Path, speech, span: float, base: float, peaks: list[Candidate],
+                    work: Path) -> list[Segment]:
+    """Распознаёт всё видео кусками около трёх минут, резы — в самых тихих местах. Куски без речи пропускаем."""
+    if cfg.language == "auto":
+        cfg.language = _guess_language(cfg, audio_path, peaks, base, work)
+    cuts, t = [0.0], 0.0
+    while span - t > 200:
+        lo, hi = int(t + 150), int(t + 190)
+        t = float(lo + int(speech[lo:hi].argmin())) if hi <= len(speech) else t + 175
+        cuts.append(t)
+    cuts.append(span)
+    out: list[Segment] = []
+    for n, (a, b) in enumerate(zip(cuts, cuts[1:]), 1):
+        log(f"этап: слушаю речь, {n * 100 // (len(cuts) - 1)}%")
+        if float((speech[int(a):int(b)] > 0.5).mean() if int(b) > int(a) else 0) < 0.05:
+            continue
+        wav = work / "all.wav"
+        try:
+            audio_mod.cut_wav(audio_path, a, b, wav)
+            out += transcribe_window(cfg, wav, offset=base + a)
+        except Exception as exc:  # noqa: BLE001
+            warn(f"кусок {a:.0f}–{b:.0f}: распознавание не удалось ({type(exc).__name__}: {exc})")
+        finally:
+            wav.unlink(missing_ok=True)
+    out.sort(key=lambda s: s.start)
+    log(f"распознано всё видео: {len(out)} фраз")
+    return out
+
+
+def _merge_moments(cfg: Config, found, peaks: list[Candidate], features, duration: float) -> list[Candidate]:
+    """Моменты по смыслу — главные, громкие места — в добавку."""
+    limit = max(10, cfg.count_per_stream * 3)
+    out: list[Candidate] = []
+    for a, b, strength, why in [m for m in found if m[2] >= 5][: limit]:
+        top = features.peak_times(a, b)
+        near = [p for p in peaks if a - 20 <= p.peak <= b + 20]
+        out.append(Candidate(start=a, end=min(b, a + cfg.max_len), peak=top[0] if top else (a + b) / 2, score=strength / 10,
+                             audio_score=max([p.audio_score for p in near], default=0.2),
+                             chat_score=max([p.chat_score for p in near], default=0.0),
+                             heat=max([p.heat for p in near], default=0.0), by_text=True, why=why))
+    room = max(4, limit - len(out))
+    for p in sorted(peaks, key=lambda c: -c.score):
+        if room <= 0:
+            break
+        if all(not (c.start - 15 <= p.peak <= c.end + 15) for c in out):
+            out.append(p)
+            room -= 1
+    out.sort(key=lambda c: c.start)
+    return out
+
+
+def _slice_transcripts(cfg: Config, full: list[Segment], candidates: list[Candidate], audio_path: Path, base: float, upper: float, work: Path):
+    import copy
+
+    transcripts: dict[int, list[Segment]] = {}
+    wavs: dict[int, tuple[Path, float]] = {}
+    for cand in candidates:
+        lo = max(base, min(cand.start, cand.peak) - cfg.context_before)
+        hi = min(upper, max(cand.end, cand.peak) + cfg.context_after * 0.6)
+        segs = [copy.deepcopy(s) for s in full if s.start >= lo and s.end <= hi]
+        transcripts[cand.index] = segs
+        if not segs:
+            continue
+        wav = work / f"cand_{cand.index:02d}.wav"
+        try:
+            audio_mod.cut_wav(audio_path, lo - base, hi - base, wav)
+            wavs[cand.index] = (wav, lo)
+        except Exception as exc:  # noqa: BLE001
+            warn(f"фрагмент {cand.index}: звук не вырезался ({type(exc).__name__})")
+    return transcripts, wavs
+
+
 def _fill_length(cfg: Config, segs: list[Segment], start: float, end: float) -> tuple[float, float]:
     """Пауз много — после вырезки клип стал бы короче минимума. Добираем соседние фразы, сначала до момента, потом после."""
     if cfg.pace == "off":
@@ -273,7 +345,7 @@ def process_stream(
         return []
 
     # Чат качается, пока качается и разбирается звук: раньше это были минуты ожидания подряд
-    side = ThreadPoolExecutor(2)
+    side = ThreadPoolExecutor(3)
     chat_task = side.submit(
         chat_mod.load_or_fetch, cfg.state, stream.video_id, stream.url, stream.duration, start_ts=stream.start_ts
     )
@@ -290,6 +362,7 @@ def process_stream(
         warn(f"аудио не скачалось: {exc}")
         return []
 
+    side.submit(llm_mod.preload, cfg)
     log("этап: ищу яркие места")
     loud_task = side.submit(audio_mod.analyze, audio_path)
 
@@ -350,19 +423,24 @@ def process_stream(
         log("новых моментов нет — стрим отмечен как обработанный")
         _finish(cfg, state, stream, work, audio_path, mark_done=not has_range)
         return []
+    base = r_start if has_range else 0.0
+    span = (r_end if has_range else stream.duration) - base
+    full = None
+    # Целиком слушаем до 3,5 часов речи: дольше — только громкие места
+    if os.environ.get("CS2CLIPS_FULL_SCAN") and speech is not None and span <= 4.5 * 3600 and llm_mod.available(cfg):
+        full = _transcribe_all(cfg, audio_path, speech, span, base, candidates, work)
+        unload_model()
+        log("этап: ищу сильные моменты по смыслу")
+        candidates = _merge_moments(cfg, llm_mod.scan_moments(cfg, full), candidates, features, stream.duration)
     for position, cand in enumerate(candidates):
         cand.index = position
-
-    transcripts, wav_paths = _transcribe_candidates(
-        cfg,
-        stream,
-        audio_path,
-        candidates,
-        work,
-        range_start=r_start if has_range else 0.0,
-        range_end=r_end if has_range else None,
-    )
-    unload_model()
+    if full is None:
+        transcripts, wav_paths = _transcribe_candidates(
+            cfg, stream, audio_path, candidates, work, range_start=base, range_end=r_end if has_range else None)
+        unload_model()
+    else:
+        transcripts, wav_paths = _slice_transcripts(cfg, full, candidates, audio_path, base, base + span, work)
+    log("этап: определяю, кто говорит")
     try:
         diar_windows = [
             (cand.index, wav_paths[cand.index][0], wav_paths[cand.index][1], transcripts[cand.index])
@@ -391,6 +469,11 @@ def process_stream(
     bounds_sources: dict[int, str] = {}
 
     def _bounds(cand: Candidate) -> None:
+        if cand.by_text:  # границы уже выбраны по смыслу
+            segs = transcripts.get(cand.index, [])
+            cand.start, cand.end = _fill_length(cfg, segs, max(0.0, cand.start - 0.15), cand.end + 0.25)
+            bounds_sources[cand.index] = "scan"
+            return
         new_start, new_end, source = choose_bounds(
             cfg, cand, transcripts.get(cand.index, []), features
         )
@@ -558,7 +641,7 @@ def make_recipe(cfg: Config, stream: StreamInfo, plan: ClipPlan, transcripts, fe
     cand = plan.candidate
     lo, hi = max(0.0, cand.start - CONTEXT), min(stream.duration, cand.end + CONTEXT)
     segs = _inside(transcripts.get(cand.index, []), lo, hi)
-    known = [cand.peak - cfg.context_before, cand.peak + cfg.context_after]
+    known = [min(cand.start, cand.peak) - cfg.context_before, max(cand.end, cand.peak) + cfg.context_after * 0.6]
     grid = [lo + k * 0.25 for k in range(int((hi - lo) / 0.25) + 1)]
     return {
         "v": 1,

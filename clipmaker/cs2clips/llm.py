@@ -91,6 +91,15 @@ def available(cfg: Config) -> bool:
     return False
 
 
+def preload(cfg: Config) -> None:
+    """Загружает модель в видеопамять заранее, пока идёт распознавание (на машине с 24 ГБ помещаются обе)."""
+    if os.environ.get("CS2CLIPS_LLM_KEEP") and cfg.llm_enabled:
+        try:
+            _ask(cfg, "Ответь {}", schema={"type": "object", "properties": {}}, num_predict=4)
+        except Exception as exc:  # noqa: BLE001
+            warn(f"модель заранее не загрузилась ({type(exc).__name__})")
+
+
 def _extract_json(text: str) -> dict | None:
     text = text.strip()
     if text.startswith("```"):
@@ -198,7 +207,7 @@ def _ask(
         # Модели с режимом размышления (Gemma 4, Qwen 3.8) без этого тратят весь ответ на рассуждения
         **({"think": False} if cfg.llm_model.startswith(("gemma4", "qwen3.8", "qwen3.6")) else {}),
         "format": schema or SCHEMA,
-        "keep_alive": "2m",
+        "keep_alive": os.environ.get("CS2CLIPS_LLM_KEEP", "2m"),
         "options": {
             "temperature": temperature,
             "top_p": 0.9,
@@ -301,7 +310,7 @@ PROMPT = """Фрагмент стрима или видео длиной {length
 Заполни поля ответа:
 - keep: false, если ничего не происходит (пустой/спокойный момент, болтовня ни о чём,
   реклама, заставка, музыка, чтение доната); иначе true.
-- score: целое 1..10, насколько клип досмотрят и перешлют. Считай честно, по пунктам: первые фразы сразу цепляют; есть событие, конфликт, признание, спор или сильная эмоция; есть развязка или панчлайн; понятно без остального видео. 9–10 — все четыре пункта, 7–8 — три, 5–6 — два, 1–4 — обычная болтовня. Большинство фрагментов — это 3–6.
+- score: целое 1..10, насколько клип досмотрят и перешлют. Считай честно, по пунктам: первые фразы сразу цепляют; есть событие, конфликт, признание, спор или сильная эмоция; есть развязка или панчлайн; понятно без остального видео. 9–10 — все четыре пункта, 7–8 — три, 5–6 — два, 1–4 — обычная болтовня. Большинство фрагментов — это 3–6. Крики и ругань, из которых непонятно, что случилось, — не выше 4.
 - type: funny, hype, fail, rage, skill, emotional, story, reaction или general. Ставь
   fail/rage/funny только если это прямо следует из речи, иначе general.
 - mood: tense, hype, funny, epic или chill.
@@ -353,7 +362,7 @@ def compare(cfg: Config, plans: list[ClipPlan], transcripts: dict[int, list[Segm
     prompt = (
         "Моменты одного видео. Расставь их от самого сильного к самому слабому для TikTok/Shorts.\n"
         "Смотри: цепляет ли первая фраза, есть ли событие или сильная эмоция, есть ли развязка, понятно ли без контекста, "
-        "захочется ли переслать. Похожие моменты не ставь рядом наверху: из пары выбери лучший.\n"
+        "захочется ли переслать. Крики и ругань без понятной причины — в конец. Похожие моменты не ставь рядом наверху: из пары выбери лучший.\n"
         f"{wish}\n" + "\n\n".join(cards) + f"\n\nВерни JSON {{\"order\": [номера от 1 до {len(top)} по силе]}}."
     )
     schema = {
@@ -371,9 +380,143 @@ def compare(cfg: Config, plans: list[ClipPlan], transcripts: dict[int, list[Segm
         warn("сравнение моментов не удалось — остаются оценки по одному")
         return
     for place, n in enumerate(order):
-        bonus = 3.0 * (1 - place / max(1, len(top) - 1))
+        bonus = 4.0 * (1 - place / max(1, len(top) - 1))
         top[n - 1].rank += bonus
         log(f"  место {place + 1}: {top[n - 1].candidate.start:.0f} c — {top[n - 1].summary[:80]}")
+
+
+SCAN_PROMPT = """Расшифровка куска видео с таймкодами [мин:сек] (распознавание могло ошибиться в словах):
+<<<
+{text}
+>>>
+{wish}Найди здесь моменты, из которых выйдет сильный короткий клип длиной {lo:.0f}–{hi:.0f} секунд. Сильный момент — это:
+смешная ситуация или удачная шутка; спор, наезд, оправдание; признание, личная или неловкая история; неожиданный поворот; резкая эмоция с понятной причиной; спорное мнение; необычный факт или совет, который хочется переслать.
+Не бери: болтовню ни о чём, рекламу, промокоды, чтение донатов, приветствия и прощания, набор выкриков без смысла.
+Начало — фраза, с которой момент понятен и цепляет; конец — сразу после развязки или реакции.
+Верни JSON: moments — от 0 до 3 моментов, у каждого start и end (мин:сек из расшифровки), strength 1..10 (9–10 — такое пересылают друзьям, 7–8 — хорошо, 5–6 — средне) и why — суть одной фразой."""
+
+SCAN_SCHEMA = {
+    "type": "object",
+    "required": ["moments"],
+    "properties": {"moments": {"type": "array", "maxItems": 3, "items": {
+        "type": "object", "required": ["why", "start", "end", "strength"],
+        "properties": {"why": {"type": "string"}, "start": {"type": "string"}, "end": {"type": "string"},
+                       "strength": {"type": "integer", "minimum": 1, "maximum": 10}}}}},
+}
+
+
+def _clock(t: float) -> str:
+    return f"{int(t) // 60}:{int(t) % 60:02d}"
+
+
+def _unclock(text: str) -> float | None:
+    m = re.fullmatch(r"\[?(?:(\d+):)?(\d+):(\d{1,2})(?:[.,]\d+)?\]?", str(text).strip())
+    return None if not m else int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+
+
+def scan_moments(cfg: Config, segs: list[Segment]) -> list[tuple[float, float, float, str]]:
+    """Читает весь текст видео кусками и находит моменты по смыслу: (начало, конец, сила, суть)."""
+    room = int(cfg.llm_ctx * 1.45)  # знаков текста в одном запросе: русское слово ~ 2 токена
+    blocks: list[list[Segment]] = []
+    cur: list[Segment] = []
+    size = 0
+    for s in segs:
+        if cur and (size + len(s.text) + 8 > room or s.start - cur[0].start > 900):
+            blocks.append(cur)
+            tail = [x for x in cur if x.start > cur[-1].end - 45]  # нахлёст: момент на стыке не потеряется
+            cur, size = list(tail), sum(len(x.text) + 8 for x in tail)
+        cur.append(s)
+        size += len(s.text) + 8
+    if cur:
+        blocks.append(cur)
+
+    def one(block: list[Segment]) -> list[tuple[float, float, float, str]]:
+        text = "\n".join(f"[{_clock(s.start)}] {s.text.strip()}" for s in block)
+        data = _ask(cfg, SCAN_PROMPT.format(text=text, wish=_wish_text(cfg), lo=max(20.0, cfg.min_len), hi=cfg.prefer_max),
+                    schema=SCAN_SCHEMA, system="Ты опытный редактор TikTok-канала. Отвечай строго JSON.", temperature=0.2, num_predict=500)
+        out = []
+        for m in (data or {}).get("moments") or []:
+            a, b = _unclock(m.get("start", "")), _unclock(m.get("end", ""))
+            if a is None or b is None or not (block[0].start - 2 <= a < b <= block[-1].end + 5):
+                continue
+            # Таймкод модели — это начало фразы: берём границы самих фраз
+            first = min(block, key=lambda s: abs(s.start - a))
+            last = min(block, key=lambda s: abs(s.start - b))
+            last = last if last.end > first.start + 5 else block[-1]
+            try:
+                out.append((first.start, max(last.end, first.end), float(m.get("strength") or 5), _clean_text(m.get("why", ""))))
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max(1, int(os.environ.get("CS2CLIPS_LLM_PARALLEL", "1")))) as ex:
+        found = [m for part in ex.map(one, blocks) for m in part]
+    found.sort(key=lambda m: -m[2])
+    kept: list[tuple[float, float, float, str]] = []
+    for m in found:
+        if all(min(m[1], k[1]) - max(m[0], k[0]) < 12 for k in kept):
+            kept.append(m)
+    log(f"по смыслу найдено моментов: {len(kept)} (кусков текста {len(blocks)})")
+    for a, b, strength, why in kept[:12]:
+        log(f"  {_clock(a)}–{_clock(b)} [{strength:.0f}] {why[:110]}")
+    return kept
+
+
+HOOK_PROMPT = """Клип для TikTok. Суть: {summary}
+Речь в клипе (возможны ошибки распознавания):
+<<<
+{speech}
+>>>
+Придумай 6 подводок — текст на плашке в первые секунды, который заставит досмотреть. И 3 названия ролика.
+
+Хорошая подводка: 3–9 слов, до 60 знаков, конкретная — про то, что происходит ИМЕННО в этом клипе, и недоговаривает развязку.
+Приёмы: вопрос, на который ответ в клипе («За что его чуть не забанили?»); неожиданное утверждение («Он сам признался в этом»); контраст («Хотел помочь — стало хуже»); яркая деталь из речи («Нашёл в сумке то, чего не ждал»).
+Плохо: «Стример в шоке», «Неожиданная реакция», «Вот это поворот», «Эмоциональный момент», «Стример впадает в ярость» — это подходит к любому ролику. Не начинай со слова «Стример». Без мата, эмодзи и кавычек. Не выдумывай того, чего нет в речи. Имена и названия — только если они звучат. Пиши на языке речи.
+Верни JSON: hooks (6), best_hook — номер лучшей от 1, titles (3), best_title — номер лучшего от 1."""
+
+GENERIC = re.compile(r"(стример (?:в|не|впад|теря)|неожиданн\w+ реакц|в шоке|эмоциональн|накал|вот это поворот|не сдержал эмоц|"
+                     r"вышел из-под контроля|вот за это|это надо видеть|смотри,? что)", re.I)
+
+
+def polish(cfg: Config, plans: list[ClipPlan], transcripts: dict[int, list[Segment]], ch_patterns) -> None:
+    """Подводки и названия для уже отобранных клипов: отдельным запросом, по полной речи, с выбором лучшей."""
+
+    def ok(text: str, speech: str, limit: int) -> str:
+        t = _normalize_hook_text(text)
+        if not (8 <= len(t) <= limit) or t.count(" ") < 1 or _has_profanity(t) or _contains_channel(t, ch_patterns):
+            return ""
+        return "" if GENERIC.search(t) or not _names_in_speech(t, speech) else t[:1].upper() + t[1:]
+
+    def one(plan: ClipPlan) -> None:
+        speech = plain_text(transcripts.get(plan.candidate.index, []), limit=cfg.llm_speech_chars)
+        data = _ask(cfg, HOOK_PROMPT.format(summary=plan.summary or "—", speech=speech), schema={
+            "type": "object", "required": ["hooks", "best_hook", "titles", "best_title"], "properties": {
+                "hooks": {"type": "array", "items": {"type": "string"}, "minItems": 6, "maxItems": 6}, "best_hook": {"type": "integer"},
+                "titles": {"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 3}, "best_title": {"type": "integer"}}},
+            system="Ты редактор TikTok-канала с миллионными просмотрами. Отвечай строго JSON.", temperature=0.8, num_predict=500)
+        if not data:
+            return
+        for key, best, limit, attr in (("hooks", "best_hook", 75, "hook"), ("titles", "best_title", 80, "title")):
+            items = [str(x) for x in data.get(key) or []]
+            b = data.get(best)
+            if isinstance(b, int) and 1 <= b <= len(items):
+                items.insert(0, items[b - 1])
+            good = next((t for t in (ok(x, speech, limit) for x in items) if t), "")
+            if good:
+                setattr(plan, attr, good)
+        log(f"  подводка {plan.candidate.start:.0f}c: {plan.hook}")
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max(1, int(os.environ.get("CS2CLIPS_LLM_PARALLEL", "1")))) as ex:
+        list(ex.map(one, plans))
+    seen: set[str] = set()
+    for plan in plans:  # одинаковых подводок в одном заказе не бывает
+        if plan.hook.lower() in seen:
+            plan.hook = plan.title
+        seen.add(plan.hook.lower())
 
 
 def dialogue_text(segments: list[Segment], limit: int = 900) -> str:
@@ -458,7 +601,12 @@ def plan_clips(
                 voice=cand.speech,
                 wish=_wish_text(cfg),
             )
-            data = _ask(cfg, prompt)
+            fast = bool(os.environ.get("CS2CLIPS_FULL_SCAN"))  # подводки и названия позже придумает polish
+            if fast:
+                prompt = prompt[: prompt.index("- hooks:")] + prompt[prompt.index("- description:"):]
+                schema = {**SCHEMA, "properties": {k: v for k, v in SCHEMA["properties"].items() if k not in ("hooks", "titles")},
+                          "required": [k for k in SCHEMA["required"] if k not in ("hooks", "titles")]}
+            data = _ask(cfg, prompt, schema=schema if fast else None)
             if not data:
                 warn(f"фрагмент {idx}: LLM не ответила, останутся шаблоны")
                 return
@@ -477,6 +625,9 @@ def plan_clips(
             mood = str(data.get("mood", "hype")).strip().lower()
             plan.mood = mood if mood in MOODS else "hype"
             plan.summary = _clean_text(data.get("summary", ""))
+            if cand.by_text:  # сила момента из чтения всего текста: 5 — середина
+                plan.rank += cand.score * 10 - 5
+                plan.summary = f"{cand.why} {plan.summary}".strip()[:300]
 
             raw_hooks = data.get("hooks")
             if not isinstance(raw_hooks, list):
@@ -498,10 +649,10 @@ def plan_clips(
                     rejected_hooks.append(f"«{raw_h[:70]}» ({err})")
 
             if valid_hooks:
-                plan.hook = _extract_pick_best(cfg, "подводка", plan.summary, valid_hooks)
+                plan.hook = valid_hooks[0] if os.environ.get("CS2CLIPS_FULL_SCAN") else _extract_pick_best(cfg, "подводка", plan.summary, valid_hooks)
             elif rejected_hooks:
                 log(f"  {cand.start:.0f}c: все хуки отклонены ({'; '.join(rejected_hooks[:3])})")
-                retried = _retry_hooks(cfg, prompt, rejected_hooks, raw_speech, ch_patterns)
+                retried = [] if os.environ.get("CS2CLIPS_FULL_SCAN") else _retry_hooks(cfg, prompt, rejected_hooks, raw_speech, ch_patterns)
                 if retried:
                     plan.hook = _extract_pick_best(cfg, "подводка", plan.summary, retried)
                     if plan.hook:
@@ -527,9 +678,9 @@ def plan_clips(
                     rejected_titles.append(f"«{raw_t[:60]}» ({err})")
 
             if valid_titles:
-                plan.title = _extract_pick_best(cfg, "название", plan.summary, valid_titles)
+                plan.title = valid_titles[0] if os.environ.get("CS2CLIPS_FULL_SCAN") else _extract_pick_best(cfg, "название", plan.summary, valid_titles)
             elif rejected_titles:
-                retried_t = _retry_titles(cfg, prompt, rejected_titles, raw_speech, ch_patterns)
+                retried_t = [] if os.environ.get("CS2CLIPS_FULL_SCAN") else _retry_titles(cfg, prompt, rejected_titles, raw_speech, ch_patterns)
                 if retried_t:
                     plan.title = _extract_pick_best(cfg, "название", plan.summary, retried_t)
 
@@ -606,12 +757,14 @@ def plan_clips(
         if plan.llm_score is None and plan.rank > -1:
             # Нет оценки LLM — опираемся на детектор (0..1 → 0..10).
             plan.rank = plan.candidate.score * 10
-        plan.rank += plan.candidate.score * 2.5
+        plan.rank += 0.0 if plan.candidate.by_text else plan.candidate.score * (1.0 if os.environ.get("CS2CLIPS_FULL_SCAN") else 2.5)
 
     if any(p.llm_score is not None for p in plans):
         compare(cfg, plans, transcripts)
     plans.sort(key=lambda p: p.rank, reverse=True)
     selected = plans[:limit]
+    if os.environ.get("CS2CLIPS_FULL_SCAN") and any(p.llm_score is not None for p in selected):
+        polish(cfg, selected, transcripts, ch_patterns)
     for clip_num, plan in enumerate(selected):
         if not plan.description:
             plan.description = template_description(plan, clip_num)

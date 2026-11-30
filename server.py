@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from aiohttp import web
+from aiohttp import ClientSession, ClientTimeout, web
 
 # Секреты машины (ключ ElevenLabs и т.п.) лежат в worker.env рядом — его кладёт деплой по SSH, в git его нет.
 _env_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "worker.env")
@@ -91,6 +91,29 @@ class Server:
     def __init__(self) -> None:
         self.tasks: dict[str, Task] = {}
         self.wake = asyncio.Event()
+        self.up_mbs: float | None = None  # скорость отправки боту, МБ/с; None — ещё меряем
+        self.up_slots = asyncio.Semaphore(2)
+
+    async def measure_upload(self) -> None:
+        """Отдаёт боту 6 МБ: машина с медленным путём до бота не годится, клипы с неё не уедут."""
+        url = os.environ.get("UPLOAD_TEST", "")
+        if not url:
+            self.up_mbs = 99.0
+            return
+        data, best = os.urandom(6 << 20), 0.0
+        for _ in range(2):
+            t = time.time()
+            try:
+                async with ClientSession(timeout=ClientTimeout(total=30)) as s:
+                    async with s.put(url, data=data) as r:
+                        if r.status == 200:
+                            best = max(best, 6.0 / max(0.01, time.time() - t))
+            except Exception as e:  # noqa: BLE001
+                log.warning("Проверка скорости до бота: %r", e)
+            if best >= 1.5:
+                break
+        self.up_mbs = round(best, 2)
+        log.info("Скорость до бота: %.2f МБ/с", best)
 
     def _auth(self, request: web.Request) -> None:
         if TOKEN and request.headers.get("Authorization") != f"Bearer {TOKEN}":
@@ -122,7 +145,8 @@ class Server:
             part = dict(t.parts[have])
             path = Path(part.pop("path"))
             resp["part"], resp["part_no"] = part, have
-            resp["part_b64"] = await asyncio.to_thread(lambda: base64.b64encode(path.read_bytes()).decode())
+            if not part.get("up") or body.get("pull"):
+                resp["part_b64"] = await asyncio.to_thread(lambda: base64.b64encode(path.read_bytes()).decode())
             resp["state"] = "running"  # пока не забрали всё, задание не закончено
             return web.json_response(resp)
         if t.state == "done" and t.result is not None:
@@ -173,7 +197,7 @@ class Server:
         return web.json_response({"ok": True, "queue": len(queued), "running": len(running),
                                   "running_clips": sum(1 for t in running if t.step in CLIP_STEPS),
                                   "running_studio": sum(1 for t in running if t.step not in (*CLIP_STEPS, *LIGHT_STEPS)),
-                                  "clips_parallel": CLIPS_PARALLEL, "broken": broken_parts()})
+                                  "clips_parallel": CLIPS_PARALLEL, "broken": broken_parts(), "up_mbs": self.up_mbs})
 
     def _can_start(self, t: Task, running: list[Task]) -> bool:
         if t.step in LIGHT_STEPS:
@@ -220,10 +244,21 @@ class Server:
             t.progress = msg
             log.info("[%s] %s", t.id[:8], msg)
 
-        progress.part, progress.parts = t.parts.append, t.parts
+        # Клип сначала отправляем боту сами (к машине за NAT снаружи бывает 20 КБ/с, а наружу — мегабайты),
+        # и только потом показываем в ответе. Не ушёл — бот заберёт его сам.
+        local: list[dict[str, Any]] = []
+        sending: list[asyncio.Task] = []
+
+        def part(item: dict[str, Any]) -> None:
+            local.append(item)
+            sending.append(asyncio.create_task(self._send_part(t, item)))
+
+        progress.part, progress.parts = part, local
 
         try:
             t.result = await STEPS[t.step](t.payload, progress)
+            if sending:
+                await asyncio.gather(*sending)
             t.state = "done"
         except Exception as e:  # noqa: BLE001
             log.exception("Задание %s упало", t.id)
@@ -233,6 +268,25 @@ class Server:
             log.info("Задание %s: %s за %s с", t.id, t.state, t.billable)
             self._gc()
             self.wake.set()
+
+    async def _send_part(self, t: Task, item: dict[str, Any]) -> None:
+        url = str(t.payload.get("upload") or "")
+        if url:
+            name = f"{uuid.uuid4().hex}.mp4"
+            path = Path(item["path"])
+            for attempt in range(3):
+                try:
+                    async with ClientSession(timeout=ClientTimeout(total=300)) as s:
+                        with path.open("rb") as f:
+                            async with self.up_slots, s.put(f"{url}/{name}", data=f, headers={"Content-Length": str(path.stat().st_size)}) as r:
+                                if r.status == 200:
+                                    item["up"] = name
+                                    break
+                                log.warning("Отправка клипа: HTTP %s", r.status)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("Отправка клипа, попытка %s: %r", attempt + 1, e)
+                await asyncio.sleep(2)
+        t.parts.append(item)
 
     def _gc(self) -> None:
         now = time.time()
@@ -265,6 +319,7 @@ def make_app() -> web.Application:
 
     async def on_start(_app: web.Application) -> None:
         _app["consumer"] = asyncio.create_task(srv.consumer())
+        _app["speed"] = asyncio.create_task(srv.measure_upload())
         log.info("Studio worker ready")  # эту строку ждёт PyWorker Vast (on_load)
 
     app.on_startup.append(on_start)

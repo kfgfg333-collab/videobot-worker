@@ -13,8 +13,8 @@ export COMFY_DIR=$WS/ComfyUI WORK_DIR=$WS/work HF_HOME=$WS/hf WORKER_LOG=$WS/wor
 export CLIPMAKER_DIR=$HERE/clipmaker
 # Новая загрузка через Xet в huggingface_hub 2.x падает при параллельных запросах («process() takes no keyword arguments»)
 export HF_HUB_DISABLE_XET=1 HF_HUB_ENABLE_HF_TRANSFER=1
-# Ускорение нарезки: 3 запроса к LLM сразу, 2 клипа собираются одновременно (пакетный Whisper выключен: он режет речь кусками по 30 с)
-export CS2CLIPS_LLM_PARALLEL=3 CS2CLIPS_CLIP_PARALLEL=2
+# Ускорение нарезки: 3 запроса к LLM сразу, 4 клипа готовятся одновременно (пакетный Whisper выключен: он режет речь кусками по 30 с)
+export CS2CLIPS_FULL_SCAN=1 CS2CLIPS_LLM_KEEP=10m CS2CLIPS_LLM_PARALLEL=3 CS2CLIPS_CLIP_PARALLEL=4
 export PATH="$HOME/.deno/bin:$PATH"
 mkdir -p "$WS" "$WORK_DIR" "$READY_DIR"
 rm -f "$READY_DIR"/*
