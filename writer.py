@@ -118,7 +118,8 @@ def write_script(brief: str, n: int, progress: Callable[[str], None], storyboard
         if genre not in GENRES:
             genre = "twist"
     guide = GENRES[genre]["guide"]
-    rule = f"Жанр: {GENRES[genre]['title']}. {guide}\n"
+    rule = (f"Жанр: {GENRES[genre]['title']}. {guide}\n"
+            "Герой, место и событие из темы остаются такими, как написал клиент: не меняй пол, возраст, имя и главный предмет.\n")
 
     progress("придумываю сюжеты")
     what = ("подачи: с какого удивительного факта начать, как он объясняется, чем закончить" if genre == "facts" else
@@ -145,7 +146,7 @@ def write_script(brief: str, n: int, progress: Callable[[str], None], storyboard
             return 0
 
     best = choose_safe(
-        f"Тема: «{brief}». Варианты:\n{listed}\n\nСначала коротко сравни их: понятно ли с первого раза, есть ли загадка в начале, "
+        f"Тема: «{brief}». Варианты:\n{listed}\n\nСначала отбрось те, где подменили героя или событие из темы. Остальные коротко сравни: понятно ли с первого раза, есть ли загадка в начале, "
         "вытекает ли финал из событий, легко ли показать картинками с одним героем. "
         'Верни JSON {"compare": "одно предложение", "best": номер}.', IDEAS)
     idea = ideas[best]
@@ -171,11 +172,30 @@ def write_script(brief: str, n: int, progress: Callable[[str], None], storyboard
     if len(drafts) > 1:
         shown = "\n\n".join(f"Вариант {i}:\n" + "\n".join(d) for i, d in enumerate(drafts, 1))
         k = choose_safe(
-                f"Тема: «{brief}». Выбери текст, который интереснее и логичнее, с грамотным русским языком и сильным финалом.\n{shown}\n\n"
+                f"Тема: «{brief}». Жанр: {GENRES[genre]['title']}. Текст, где подменили героя или событие из темы, не выбирай. Выбери текст, который интереснее и логичнее, с грамотным русским языком и сильным финалом.\n{shown}\n\n"
                 'Верни JSON {"compare": "одно предложение", "best": номер}.', len(drafts))
         lines = drafts[k]
     else:
         lines = drafts[0]
+
+    progress("проверяю тему")
+    try:
+        told = " ".join(lines)
+        check = json.loads(ask(
+            f"Тема клиента: «{brief}».\nТекст ролика: {told}\n\nГлавный герой и событие темы есть в тексте, не подменены другими? "
+            "Финал понятен и следует из событий? "
+            'Верни JSON {"on_topic": true/false, "clear": true/false, "fix": "что исправить, одно предложение"}.', 0.1, 300, as_json=True))
+    except Exception as e:  # noqa: BLE001 — проверка не должна ронять сценарий
+        log.warning("Проверка темы не удалась: %s", e)
+        check = {}
+    if check.get("on_topic") is False or check.get("clear") is False:
+        numbered = "\n".join(f"{i}. {x}" for i, x in enumerate(lines, 1))
+        try:
+            lines = retry(lambda: parse_lines(ask(
+                f"Тема клиента: «{brief}».\n{rule}Текст:\n{numbered}\n\nЗамечание редактора: {check.get('fix') or 'верни героя и событие темы'}.\n"
+                f"Перепиши весь текст под тему: ровно {n} строк «1. ...», в каждой 10–13 слов. Только строки.", 0.6, 700), n), 2)
+        except ValueError as e:
+            log.warning("Переписать под тему не вышло: %s", e)
 
     progress("редактирую текст")
     for _ in range(2):
