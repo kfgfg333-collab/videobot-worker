@@ -31,6 +31,25 @@ class Shot:
     cx: float
     cy: float
     height: float
+    top: float = 0.0  # лицо в исходнике: верх и подбородок (0 — лица нет)
+    chin: float = 0.0
+
+
+def hook_place(shots: list[Shot], out_h: int, subs_y: int, seconds: float) -> int:
+    """Где поставить плашку, чтобы она не закрывала лица первых секунд: под подбородком, над головой или ниже субтитров."""
+    tops, chins = [], []
+    for s in shots:
+        if s.start < seconds and s.chin:
+            k, y0 = out_h / s.height, s.cy - s.height / 2
+            tops.append((s.top - y0) * k)
+            chins.append((s.chin - y0) * k)
+    if not chins:
+        return int(out_h * 0.2)
+    below = max(chins) + 175
+    if below <= subs_y - 215:
+        return int(below)
+    above = min(tops) - 0.35 * (max(chins) - min(tops)) - 150
+    return int(above) if above >= 130 else int(subs_y + 230)
 
 
 @dataclass
@@ -177,11 +196,11 @@ def plan(video: Path, src_w: int, src_h: int, words, trim: float, duration: floa
             out.append(Shot(s0, s1, src_w / 2, src_h / 2, src_h))
             continue
 
-        def frame_of(tr: _Track) -> tuple[float, float, float]:
+        def frame_of(tr: _Track) -> tuple[float, float, float, float, float]:
             cx, cy, _w, h = tr.mid()
             # Лицо не мельче примерно 1/6 кадра; сильнее 0,62 высоты не режем — будет мыло
             height = float(np.clip(h * 6.0, 0.62 * src_h, src_h))
-            return cx, cy + 0.13 * height, height
+            return cx, cy + 0.13 * height, height, cy - h / 2, cy + h / 2
 
         if len(good) == 1:
             out.append(Shot(s0, s1, *frame_of(good[0])))
@@ -190,7 +209,8 @@ def plan(video: Path, src_w: int, src_h: int, words, trim: float, duration: floa
         xs = [t.mid()[0] for t in good]
         widest = max(t.mid()[2] for t in good)
         if max(xs) - min(xs) + 1.5 * widest <= full_w * 0.95:  # оба помещаются в вертикальный кадр
-            out.append(Shot(s0, s1, (max(xs) + min(xs)) / 2, src_h / 2, src_h))
+            out.append(Shot(s0, s1, (max(xs) + min(xs)) / 2, src_h / 2, src_h,
+                            min(t.mid()[1] - t.mid()[3] / 2 for t in good), max(t.mid()[1] + t.mid()[3] / 2 for t in good)))
             last_side = (max(xs) + min(xs)) / 2 / src_w
             continue
         # Несколько человек далеко друг от друга: на каждой реплике — тот, у кого двигаются губы
@@ -232,7 +252,7 @@ def plan(video: Path, src_w: int, src_h: int, words, trim: float, duration: floa
             out.append(Shot(t0, t1, *frame_of(tr)))
         switches += len(steady) - 1
         last_side = steady[-1][1].mid()[0] / src_w
-    shots = [Shot(s.start - trim, s.end - trim, *_fit(s, src_w, src_h, aspect)) for s in out]
+    shots = [Shot(s.start - trim, s.end - trim, *_fit(s, src_w, src_h, aspect), s.top, s.chin) for s in out]
     log(f"кадр по людям: склеек {len(cuts)}, планов {len(shots)}, переключений на говорящего {switches}")
     return shots
 

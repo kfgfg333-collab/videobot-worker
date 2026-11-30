@@ -805,7 +805,7 @@ def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str]
     if src_dur - duration * cfg.speed > 0.5:
         log(f"вырезано пустоты: {src_dur - duration * cfg.speed:.1f} c, осталось {duration:.1f} c")
     if shots:
-        shots = director.align([director.Shot(tm.at(s.start), tm.at(s.end), s.cx, s.cy, s.height) for s in shots],
+        shots = director.align([director.Shot(tm.at(s.start), tm.at(s.end), s.cx, s.cy, s.height, s.top, s.chin) for s in shots],
                                [tm.at(a) for a, _ in tm.pieces[1:]], [tm.at(c) for c in scene_cuts]) or None
     words = tm.words(_fix_words(words, recipe.get("replace") or []))
     mute = [(max(0.0, w.start - 0.04), w.end + 0.04) for w in words if spec_mod.is_bad(w.text)] if cfg.censor else []
@@ -840,6 +840,7 @@ def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str]
 
     lay = layout(cfg, src_w, src_h, cam, cam_timeline=timeline)
     lay.people = bool(shots)
+    hook_y = director.hook_place(shots, cfg.height, lay.subs_y, hook_dur) if shots else lay.hook_y
     ass_path = subtitles.build(
         cfg,
         workdir / "subs.ass",
@@ -848,7 +849,7 @@ def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str]
         hook_dur=hook_dur,
         words=words if cfg.subs_enabled else [],
         channel=stream.channel,
-        hook_y=lay.hook_y,
+        hook_y=hook_y,
         subs_y=lay.subs_y,
         mode=lay.mode,
     )
