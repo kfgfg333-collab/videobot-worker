@@ -852,6 +852,7 @@ def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str]
         hook_y=hook_y,
         subs_y=lay.subs_y,
         mode=lay.mode,
+        people=bool(shots),
     )
 
     mood = (recipe.get("style") or {}).get("music_mood") or recipe["mood"]

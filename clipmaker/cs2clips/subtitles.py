@@ -78,6 +78,10 @@ def _group_words(
             groups.append(current)
             current = [word]
             continue
+        if word.start - min(current[-1].end, current[-1].start + 1.2) > 0.9:  # пауза — новая строка, старая не висит
+            groups.append(current)
+            current = [word]
+            continue
         joined = " ".join(w.text for w in current + [word])
         if len(current) >= max_words or len(joined) > max_chars:
             groups.append(current)
@@ -101,6 +105,7 @@ def build(
     hook_y: int | None = None,
     subs_y: int | None = None,
     mode: str = "pad_blur",
+    people: bool = False,
 ) -> Path:
     width, height = cfg.width, cfg.height
     full_frame = mode != "pad_blur"
@@ -125,6 +130,9 @@ def build(
     accent_col = ass_color(cfg.style_accent)
     hook_box_col = ass_color(cfg.style_dark, alpha=38)  # плашка ~15% прозрачности
     accent_tag = r"{\c" + accent_col + r"&}"
+    # В разговоре двух людей слова второго выделяются своим цветом
+    accent2 = "#FFD400" if cfg.style_accent.upper() in ("#32ADE6", "#00C2FF") else "#32ADE6"
+    accent2_tag = r"{\c" + ass_color(accent2) + r"&}"
     white_tag = r"{\c" + text_col + r"&}"
     lines: list[str] = [
         HEADER.format(
@@ -164,7 +172,7 @@ def build(
     # иначе две строки рисуются одна поверх другой.
     sub_words = (
         [w for w in words if getattr(w, "speaker", "streamer") == "streamer"]
-        if cfg.subtitles_speakers == "streamer"
+        if cfg.subtitles_speakers == "streamer" and not people
         else words
     )
     grouped = (
@@ -190,7 +198,8 @@ def build(
             rendered = [spec.mask(r) if spec.is_bad(r) else r for r in rendered]
         if cfg.style_subtitle_upper:
             rendered = [r.upper() for r in rendered]
-        if getattr(group[0], "speaker", "streamer") != "streamer":
+        second = getattr(group[0], "speaker", "streamer") != "streamer"
+        if second and not people:
             start = max(group[0].start, prev_end)
             end = min(group_end, duration)
             if end - start >= 0.04:
@@ -208,7 +217,7 @@ def build(
                 continue
             pieces = [
                 (
-                    accent_tag
+                    (accent2_tag if second else accent_tag)
                     + r"{\fscx112\fscy112}"
                     + rendered[j]
                     + r"{\fscx100\fscy100}"
