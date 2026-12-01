@@ -20,12 +20,19 @@ mkdir -p "$WS" "$WORK_DIR" "$READY_DIR"
 rm -f "$READY_DIR"/*
 
 echo "== системные пакеты"
-if ! command -v ffmpeg >/dev/null || ! command -v unzip >/dev/null || ! command -v zstd >/dev/null || ! fc-list | grep -qi dejavu; then
-  apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg fonts-dejavu-core git unzip zstd >/dev/null
+if ! command -v ffmpeg >/dev/null || ! command -v unzip >/dev/null || ! command -v zstd >/dev/null || ! command -v curl >/dev/null || ! fc-list 2>/dev/null | grep -qi dejavu; then
+  apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg fonts-dejavu-core git unzip zstd curl ca-certificates fontconfig procps >/dev/null
 fi
-pip install -q -r "$HERE/requirements.txt" pyyaml
+pip install -q uv >/dev/null 2>&1 || true
+pipx() { if command -v uv >/dev/null; then uv pip install --system -q "$@"; else pip install -q "$@"; fi; }
+if [ "${SKIP_STUDIO:-0}" = "1" ]; then
+  # Машине для нарезки не нужны библиотеки Студии: это минуты установки
+  pipx aiohttp huggingface_hub hf_transfer pillow pyyaml
+else
+  pipx -r "$HERE/requirements.txt" pyyaml
+fi
 # Brotli 1.1 из образа несовместим с httpx2 в huggingface_hub 2.x («process() takes no keyword arguments»)
-pip install -q -U "brotli>=1.2"
+pipx -U "brotli>=1.2"
 
 echo "== Ollama"
 command -v ollama >/dev/null || curl -fsSL https://ollama.com/install.sh | sh

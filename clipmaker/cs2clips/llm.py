@@ -481,6 +481,33 @@ GENERIC = re.compile(r"(стример (?:в|не|впад|теря)|неожи�
                      r"вышел из-под контроля|вот за это|это надо видеть|смотри,? что)", re.I)
 
 
+def name_visual(cfg: Config, title: str, channel: str, lyrics: list[str]) -> list[dict]:
+    """Подписи к клипам из видео без разговора: по названию ролика и словам песни, если они есть."""
+    n = len(lyrics)
+    plain = [{"hook": "", "title": title[:80], "description": title[:200], "tags": ["shorts", "клип"]} for _ in range(n)]
+    if not n or not available(cfg):
+        return plain
+    parts = "\n".join(f"{i}. {t or '(слов нет)'}" for i, t in enumerate(lyrics, 1))
+    data = _ask(cfg, f"Из видео «{title}» (канал {channel}) вырезано {n} ярких отрывков без разговора: музыка, танец, игра или спорт. "
+                f"Слова, которые удалось расслышать:\n{parts}\n\nДля каждого придумай по-русски: hook — короткая надпись на экране до 40 знаков "
+                "(не выдумывай событий, можно о настроении или вопрос зрителю), title — название до 60 знаков, description — 1–2 предложения "
+                "с вопросом зрителю, tags — 3–5 тегов без решётки. Без мата. Верни JSON: clips — список по порядку.",
+                schema={"type": "object", "required": ["clips"], "properties": {"clips": {"type": "array", "minItems": n, "maxItems": n, "items": {
+                    "type": "object", "required": ["hook", "title", "description", "tags"], "properties": {
+                        "hook": {"type": "string"}, "title": {"type": "string"}, "description": {"type": "string"},
+                        "tags": {"type": "array", "items": {"type": "string"}}}}}}},
+                system="Ты редактор TikTok-канала. Отвечай строго JSON.", temperature=0.6, num_predict=220 * n)
+    items = (data or {}).get("clips") or []
+    for i, it in enumerate(items[:n]):
+        for k, limit in (("hook", 60), ("title", 90), ("description", 300)):
+            v = re.sub(r"\s+", " ", str(it.get(k) or "")).strip(" \"«»")
+            if v and not _has_profanity(v) and len(v) <= limit:
+                plain[i][k] = v
+        tags = [re.sub(r"[#\s]+", "", str(t))[:30] for t in it.get("tags") or [] if str(t).strip()]
+        plain[i]["tags"] = list(dict.fromkeys(["shorts", *tags]))[:8]
+    return plain
+
+
 def polish(cfg: Config, plans: list[ClipPlan], transcripts: dict[int, list[Segment]], ch_patterns) -> None:
     """Подводки и названия для уже отобранных клипов: отдельным запросом, по полной речи, с выбором лучшей."""
 
@@ -749,7 +776,7 @@ def plan_clips(
         if plan.description and not _description_grounded(plan.description, speech):
             plan.description = ""
 
-        base_tags = ["shorts", "стрим", "нарезка"]
+        base_tags = ["shorts", "нарезка"]
         llm_tags = [
             t
             for t in plan.tags

@@ -130,9 +130,6 @@ def build(
     accent_col = ass_color(cfg.style_accent)
     hook_box_col = ass_color(cfg.style_dark, alpha=38)  # плашка ~15% прозрачности
     accent_tag = r"{\c" + accent_col + r"&}"
-    # В разговоре двух людей слова второго выделяются своим цветом
-    accent2 = "#FFD400" if cfg.style_accent.upper() in ("#32ADE6", "#00C2FF") else "#32ADE6"
-    accent2_tag = r"{\c" + ass_color(accent2) + r"&}"
     white_tag = r"{\c" + text_col + r"&}"
     lines: list[str] = [
         HEADER.format(
@@ -159,9 +156,9 @@ def build(
         # Первая строка — цветом акцента, остальные белым (стиль Hook).
         cleaned[0] = accent_tag + cleaned[0] + r"{\c&H00FFFFFF&}"
         text = r"\N".join(cleaned)
-        start = 0.05
+        start = 0.0
         end = max(1.2, min(duration - 0.1, hook_dur))
-        anim = r"{\fad(180,260)\t(0,220,\fscx104\fscy104)}"
+        anim = r"{\fad(0,260)\t(0,220,\fscx104\fscy104)}"  # видна с первого кадра: он же обложка
         lines.append(
             f"Dialogue: 1,{ass_time(start)},{ass_time(end)},Hook,,0,0,0,,"
             f"{anim}{{\\an5\\pos({width // 2},{hook_y})}}{text}"
@@ -170,6 +167,8 @@ def build(
     # --- субтитры (по словам, с подсветкой текущего) ---
     # События идут строго друг за другом: соседние группы не пересекаются по времени,
     # иначе две строки рисуются одна поверх другой.
+    if people:  # разговор: цвет один на всех, поэтому и строки не делим по говорящим
+        words = [Word(start=w.start, end=w.end, text=w.text) for w in words]
     sub_words = (
         [w for w in words if getattr(w, "speaker", "streamer") == "streamer"]
         if cfg.subtitles_speakers == "streamer" and not people
@@ -198,8 +197,7 @@ def build(
             rendered = [spec.mask(r) if spec.is_bad(r) else r for r in rendered]
         if cfg.style_subtitle_upper:
             rendered = [r.upper() for r in rendered]
-        second = getattr(group[0], "speaker", "streamer") != "streamer"
-        if second and not people:
+        if getattr(group[0], "speaker", "streamer") != "streamer":
             start = max(group[0].start, prev_end)
             end = min(group_end, duration)
             if end - start >= 0.04:
@@ -217,7 +215,7 @@ def build(
                 continue
             pieces = [
                 (
-                    (accent2_tag if second else accent_tag)
+                    accent_tag
                     + r"{\fscx112\fscy112}"
                     + rendered[j]
                     + r"{\fscx100\fscy100}"

@@ -475,10 +475,10 @@ def _audio_graph(
             f":measured_thresh={measured['input_thresh']}"
             f":offset={measured['target_offset']}:linear=true"
         )
-    fade_out = max(0.0, duration - 0.35)
+    fade_out = max(0.0, duration - 0.12)
     parts.append(
         f"{label}{loud},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,alimiter=limit=0.95,"
-        f"afade=t=out:st={fade_out:.3f}:d=0.35[a]"
+        f"afade=t=out:st={fade_out:.3f}:d=0.12[a]"
     )
     return ";".join(parts)
 
@@ -764,9 +764,7 @@ def render(
             f";{post}{'hflip,' if cfg.mirror else ''}"
             f"eq=contrast={1.06 * cfg.contrast:.3f}:saturation={1.12 * cfg.saturation:.3f}:gamma=1.02"
             f":brightness={cfg.brightness:.3f},"
-            f"unsharp=5:5:0.5:3:3:0.0,ass={ass.name}:fontsdir=fonts,"
-            f"fade=t=in:st=0:d=0.15,"
-            f"fade=t=out:st={max(0.0, duration - 0.35):.3f}:d=0.35[vid]"
+            f"unsharp=5:5:0.5:3:3:0.0,ass={ass.name}:fontsdir=fonts[vid]"
         )
         graph += (
             _progress_filter(cfg, duration)

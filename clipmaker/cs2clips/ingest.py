@@ -152,7 +152,7 @@ def video_to_stream(url: str) -> StreamInfo:
     duration = float(info.get("duration") or 0)
     if duration <= 0:
         raise RuntimeError("не удалось определить длительность")
-    if duration < 180:
+    if duration < 45:
         raise RuntimeError("слишком короткое видео для нарезки")
     platform = _platform(info)
     start_ts = _entry_timestamp(info) or time.time()

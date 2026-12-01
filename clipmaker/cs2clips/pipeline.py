@@ -27,6 +27,7 @@ from .state import State
 from .transcribe import (
     Segment,
     detect_language,
+    transcribe_song,
     load_model,
     Word,
     ngrams,
@@ -193,6 +194,64 @@ def _slice_transcripts(cfg: Config, full: list[Segment], candidates: list[Candid
         except Exception as exc:  # noqa: BLE001
             warn(f"фрагмент {cand.index}: звук не вырезался ({type(exc).__name__})")
     return transcripts, wavs
+
+
+def visual_recipes(cfg: Config, stream: StreamInfo, features, heat, base: float, span: float, audio_path: Path, work: Path,
+                   style: dict | None) -> list[dict]:
+    """Музыка, танец, спорт, игра без слов: берём места, где громче и интереснее зрителям. Паузы не режем, музыку не подмешиваем."""
+    import numpy as np
+
+    log("этап: ищу яркие места без слов")
+    length = min(24.0, span * 0.8) if cfg.max_len >= 60 else max(8.0, min(cfg.max_len * 0.97, span * 0.8))
+    length = max(length, min(cfg.min_len, 24.0)) if cfg.max_len < 60 else length
+    sec = np.arange(0, max(1, int(span)))
+    z = np.interp(base + sec + 0.5, features.times, features.z)
+    h = np.zeros_like(z)
+    if heat is not None and len(heat):
+        h[: min(len(h), len(heat))] = heat[: len(h)]
+        h = (h - h.min()) / max(1e-6, float(h.max() - h.min()))
+    z = (z - z.min()) / max(1e-6, float(z.max() - z.min()))
+    n = int(length)
+    total = np.convolve(z + 1.6 * h, np.ones(n) / n, "valid") if len(z) > n else np.array([1.0])
+    picked: list[int] = []
+    for i in np.argsort(total)[::-1]:
+        if all(abs(int(i) - p) >= n + 1 for p in picked):
+            picked.append(int(i))
+        if len(picked) >= cfg.count_per_stream * 2:
+            break
+    cands: list[Candidate] = []
+    for k, i in enumerate(picked):
+        # Начинаем с резкого вступления рядом (удар, припев), а не с середины такта
+        lo, hi = base + max(0, i - 2), base + i + 2
+        mask = (features.times >= lo) & (features.times <= hi)
+        rise = np.diff(features.db[mask])
+        start = float(features.times[mask][int(rise.argmax())]) if rise.size else base + i
+        start = max(base, min(start, base + span - length))
+        cands.append(Candidate(start=round(start, 2), end=round(start + length, 2), peak=round(start + length / 2, 2),
+                               score=float(total[i]), audio_score=float(z[i:i + n].mean()), chat_score=0.0, speech=0.0, index=k))
+    lyrics: dict[int, list[Segment]] = {}
+    for c in cands[: cfg.count_per_stream]:
+        wav = work / f"song_{c.index}.wav"
+        try:
+            audio_mod.cut_wav(audio_path, c.start - base, c.end - base, wav)
+            lyrics[c.index] = transcribe_song(cfg, wav, offset=c.start)
+        except Exception as exc:  # noqa: BLE001 — без слов тоже хорошо
+            warn(f"слова не распознаны ({type(exc).__name__})")
+        finally:
+            wav.unlink(missing_ok=True)
+    unload_model()
+    names = llm_mod.name_visual(cfg, stream.title, stream.channel_name or stream.channel,
+                                [" ".join(s.text for s in lyrics.get(c.index, []))[:300] for c in cands])
+    out = []
+    for c, name in zip(cands, names):
+        plan = ClipPlan(candidate=c, rank=5 + c.score, mood="hype", hook=name["hook"], title=name["title"],
+                        description=name["description"], tags=name["tags"], summary=stream.title)
+        r = make_recipe(cfg, stream, plan, lyrics, features, "visual")
+        r["style"] = {"pace": "off", "music": False, **{k: v for k, v in (style or {}).items() if k not in ("music", "music_mood")}}
+        r["known"] = [c.start, c.end]
+        r["no_speech"] = True
+        out.append(r)
+    return out
 
 
 def _fill_length(cfg: Config, segs: list[Segment], start: float, end: float) -> tuple[float, float]:
@@ -430,10 +489,6 @@ def process_stream(
     candidates = [
         c for c in candidates if not state.used_window(stream.video_id, c.start, c.end)
     ]
-    if not candidates:
-        log("новых моментов нет — стрим отмечен как обработанный")
-        _finish(cfg, state, stream, work, audio_path, mark_done=not has_range)
-        return []
     base = r_start if has_range else 0.0
     span = (r_end if has_range else stream.duration) - base
     full = None
@@ -503,10 +558,6 @@ def process_stream(
         c for c in candidates if not state.used_window(stream.video_id, c.start, c.end)
     ]
     candidates = _dedup_overlaps(candidates, max_overlap=15.0)
-    if not candidates:
-        log("новых моментов после уточнения границ нет")
-        _finish(cfg, state, stream, work, audio_path, mark_done=not has_range)
-        return []
 
     # Реклама, музыка и тишина дают пустой, редкий или повторяющийся текст.
     recurring = _recurring(candidates, transcripts)
@@ -531,9 +582,7 @@ def process_stream(
                 f"цикличность={loop:.2f}, речь={cand.speech:.2f}"
             )
     if not usable:
-        warn("ни в одном окне нет разборчивой живой речи — клипов не будет")
-        _finish(cfg, state, stream, work, audio_path, mark_done=not has_range)
-        return []
+        warn("разговора в видео нет — выбираю по энергии и интересу зрителей")
     log(f"к оценке осталось {len(usable)} из {len(candidates)} окон")
 
     clipped_transcripts = {
@@ -547,7 +596,7 @@ def process_stream(
         cfg.count_per_stream * 2,
         channel=stream.channel,
         channel_aliases=aliases,
-    )
+    ) if usable else []
 
     made: list[Path] = []
     failed = 0
@@ -572,6 +621,8 @@ def process_stream(
         recipe["style"] = dict(style or {})
         eligible.append(recipe)
 
+    if not eligible:
+        eligible = visual_recipes(cfg, stream, features, heat, base, span, audio_path, work, style)
     total = min(cfg.count_per_stream, len(eligible))
     done_lock = threading.Lock()
 
@@ -768,7 +819,7 @@ def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str]
     # Правка ушла за пределы распознанного — дослушиваем сам фрагмент
     segments = recipe_segments(recipe)
     known = recipe.get("known") or [c_start, c_end]
-    if c_start < known[0] - 1 or c_end > known[1] + 1:
+    if not recipe.get("no_speech") and (c_start < known[0] - 1 or c_end > known[1] + 1):
         try:
             wav = audio_mod.cut_wav(segment, 0, actual, workdir / "extra.wav")
             heard = transcribe_window(cfg, wav, offset=start)

@@ -263,6 +263,25 @@ def transcribe_window(
     return result
 
 
+def transcribe_song(cfg: Config, wav_path: Path, offset: float = 0.0) -> list[Segment]:
+    """Слова песни: без отсева «не речь» (пение им часто считается), но с отсевом выдумок и зацикливания."""
+    model = load_model(cfg)
+    segments, _ = model.transcribe(
+        str(wav_path), language=None if cfg.language == "auto" else cfg.language, beam_size=5, temperature=0.0,
+        vad_filter=False, condition_on_previous_text=False, word_timestamps=True, no_repeat_ngram_size=4,
+        compression_ratio_threshold=2.2, log_prob_threshold=-1.0)
+    out: list[Segment] = []
+    for s in segments:
+        text = (s.text or "").strip()
+        if not text or s.avg_logprob < -0.85 or s.compression_ratio > 2.2 or _is_hallucination(text, set()):
+            continue
+        words = [Word(start=offset + w.start, end=offset + w.end, text=w.word.strip()) for w in (s.words or [])
+                 if w.word.strip() and w.probability >= 0.25]
+        if words:
+            out.append(Segment(start=words[0].start, end=words[-1].end, text=text, words=words))
+    return out
+
+
 def detect_language(cfg: Config, wav_path: Path) -> tuple[str, float]:
     from faster_whisper.audio import decode_audio
 

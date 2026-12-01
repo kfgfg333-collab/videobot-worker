@@ -5,7 +5,7 @@ set -euo pipefail
 
 PART=$1
 : "${WS:?}" "${HERE:?}" "${COMFY_DIR:?}" "${CLIPMAKER_DIR:?}"
-pipi() { flock /tmp/pip.lock pip install -q "$@"; }
+pipi() { if command -v uv >/dev/null; then flock /tmp/pip.lock uv pip install --system -q "$@"; else flock /tmp/pip.lock pip install -q "$@"; fi; }
 
 case "$PART" in
   script)
