@@ -16,6 +16,9 @@ export HF_HUB_DISABLE_XET=1 HF_HUB_ENABLE_HF_TRANSFER=1
 # Ускорение нарезки: 3 запроса к LLM сразу, 4 клипа готовятся одновременно (пакетный Whisper выключен: он режет речь кусками по 30 с)
 export CS2CLIPS_FULL_SCAN=1 CS2CLIPS_WHISPER_WORKERS=2 CS2CLIPS_LLM_KEEP=10m CS2CLIPS_LLM_PARALLEL=3 CS2CLIPS_CLIP_PARALLEL=4
 export PATH="$HOME/.deno/bin:$PATH"
+# В лёгком образе нет системных cuBLAS/cuDNN: Whisper берёт их из пакетов Python (ставит provision.sh)
+SP=$(python -c "import site;print(site.getsitepackages()[0])")
+export LD_LIBRARY_PATH="$SP/nvidia/cublas/lib:$SP/nvidia/cudnn/lib:${LD_LIBRARY_PATH:-}"
 mkdir -p "$WS" "$WORK_DIR" "$READY_DIR"
 rm -f "$READY_DIR"/*
 
@@ -61,8 +64,8 @@ part() {
   echo "!! часть $1 не поднялась"
 }
 
-# Модель сценариев — первой и без конкуренции за канал
-part script
+# Полной машине модель сценариев — первой и без конкуренции за канал; машине для нарезки — всё сразу (~4 мин вместо 6)
+if [ "${SKIP_STUDIO:-0}" = "1" ]; then part script & else part script; fi
 [ "${SKIP_CLIPS:-0}" = "1" ] || part clips &
 [ "${SKIP_STUDIO:-0}" = "1" ] || part studio &
 wait

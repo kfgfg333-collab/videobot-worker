@@ -30,6 +30,13 @@ case "$PART" in
     # Whisper скачиваем заранее, один раз — иначе нарезка начнёт качать его параллельно из многих потоков
     WM=$(python -c "import yaml;print(yaml.safe_load(open('$CLIPMAKER_DIR/config.server.yaml'))['transcribe']['model'])")
     python -c "from faster_whisper import WhisperModel; WhisperModel('$WM', device='cpu', compute_type='int8', download_root='$CLIPMAKER_DIR/models/whisper')"
+    # Проверяем распознавание делом: лучше узнать о поломке здесь, чем в заказе клиента
+    python -c "
+import numpy as np
+from faster_whisper import WhisperModel
+m = WhisperModel('$WM', device='cuda', compute_type='float16', download_root='$CLIPMAKER_DIR/models/whisper')
+list(m.transcribe(np.zeros(16000, dtype=np.float32), language='ru', beam_size=1)[0])
+print('распознавание работает')"
     # Нарезке нужна и модель для хуков
     until [ -f "$READY_DIR/script" ]; do
       [ -f "$READY_DIR/script.failed" ] && exit 1
