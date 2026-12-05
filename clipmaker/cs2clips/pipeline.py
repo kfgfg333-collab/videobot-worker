@@ -903,6 +903,9 @@ def _hook_y(cfg: Config, hook: str, hook_dur: float, lay, cam, shots, duo, subs_
     if duo is not None:
         half = (h // 2) // 2 * 2
         faces = director.faces_out(duo.top, half, hook_dur) + director.faces_out(duo.bottom, h - half, hook_dur, half)
+        # Где в склейке один человек, он на весь кадр — его лицо тоже не закрываем
+        alone = [s for s in duo.single if any(abs(s.start - a) < 0.05 for a, _b in duo.spans)]
+        faces += director.faces_out(alone, h, hook_dur)
         preferred = half
     elif shots:
         faces = director.faces_out(shots, h, hook_dur)
