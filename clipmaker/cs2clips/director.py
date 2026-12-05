@@ -52,6 +52,51 @@ def hook_place(shots: list[Shot], out_h: int, subs_y: int, seconds: float) -> in
     return int(above) if above >= 130 else int(subs_y + 230)
 
 
+def faces_out(shots: list[Shot], out_h: int, seconds: float, offset: int = 0) -> list[tuple[float, float]]:
+    """Лица первых секунд в координатах итогового кадра: (верх, низ) с запасом на волосы и подбородок."""
+    out = []
+    for s in shots:
+        if s.start < seconds and s.chin:
+            k, y0 = out_h / s.height, s.cy - s.height / 2
+            top, chin = (s.top - y0) * k, (s.chin - y0) * k
+            pad = 0.35 * (chin - top)
+            out.append((offset + top - pad, offset + chin + 0.5 * pad))
+    return out
+
+
+def safe_hook_y(height: int, faces: list[tuple[float, float]], lines: int, subs_y: int | None, preferred: int,
+                size: int = 96) -> int:
+    """Центр плашки так, чтобы она не закрывала ни одно лицо и не налезала на субтитры."""
+    half = lines * size * 0.6 + 26  # строка ~1,2 кегля, плюс поля плашки
+    busy = [(a, b) for a, b in faces if b > a]
+    if subs_y is not None:
+        busy.append((subs_y - 70, subs_y + 70))
+    lo, hi = 90 + half, height - 90 - half
+
+    def clash(y: float) -> float:
+        return sum(max(0.0, min(b, y + half) - max(a, y - half)) for a, b in busy)
+
+    options = [float(preferred)]
+    for a, b in busy:
+        options += [a - 30 - half, b + 30 + half]
+    options += [lo, height * 0.5, hi]
+    options = [min(hi, max(lo, y)) for y in options]
+    free = [y for y in options if clash(y) == 0]
+    if free:
+        return int(min(free, key=lambda y: abs(y - preferred)))
+    return int(min(options, key=clash))
+
+
+@dataclass
+class DuoPlan:
+    """Оба собеседника сразу: верх и низ кадра; где в склейке один человек — он на весь кадр."""
+
+    top: list[Shot]
+    bottom: list[Shot]
+    single: list[Shot]
+    spans: list[tuple[float, float]]  # где показываем одного (время от начала клипа)
+
+
 @dataclass
 class _Track:
     boxes: list[tuple[int, float, float, float, float]] = field(default_factory=list)  # (№ кадра, cx, cy, w, h)
@@ -255,6 +300,53 @@ def plan(video: Path, src_w: int, src_h: int, words, trim: float, duration: floa
     shots = [Shot(s.start - trim, s.end - trim, *_fit(s, src_w, src_h, aspect), s.top, s.chin) for s in out]
     log(f"кадр по людям: склеек {len(cuts)}, планов {len(shots)}, переключений на говорящего {switches}")
     return shots
+
+
+def plan_duo(video: Path, src_w: int, src_h: int, trim: float, duration: float, out_w: int, out_h: int) -> DuoPlan | None:
+    """План «оба в кадре»: в каждой склейке два главных лица — левое сверху, правое снизу. None — двоих нет."""
+    cuts = find_cuts(video)
+    tracks, counts, share, total = _track_faces(video, src_w, src_h, cuts)
+    if share < MIN_FACES or not total:
+        return None
+    half = out_h // 2
+    a_half, a_full = out_w / half, out_w / out_h
+    bounds = [0.0, *cuts, 1e9]
+    top, bottom, single, spans = [], [], [], []
+    pairs = 0
+
+    def frame(tr: _Track, mult: float, src_part: float) -> tuple[float, float, float, float, float]:
+        cx, cy, _w, h = tr.mid()
+        height = float(np.clip(h * mult, src_part * src_h, src_h))
+        return cx, cy + 0.08 * height, height, cy - h / 2, cy + h / 2
+
+    for si, shot_tracks in enumerate(tracks):
+        s0, s1 = max(bounds[si], trim), min(bounds[si + 1], trim + duration)
+        if s1 - s0 < 0.02:
+            continue
+        good = [t for t in shot_tracks if len(t.boxes) >= max(2, 0.25 * counts[si])]
+        if good:
+            big = max(t.mid()[3] for t in good)
+            good = sorted([t for t in good if t.mid()[3] >= 0.45 * big], key=lambda t: -len(t.boxes) * t.mid()[3])
+        if len(good) >= 2:
+            a, b = sorted(good[:2], key=lambda t: t.mid()[0])
+            pairs += 1
+            ta, tb = Shot(s0, s1, *frame(a, 3.4, 0.3)), Shot(s0, s1, *frame(b, 3.4, 0.3))
+            top.append(Shot(s0, s1, *_fit(ta, src_w, src_h, a_half), ta.top, ta.chin))
+            bottom.append(Shot(s0, s1, *_fit(tb, src_w, src_h, a_half), tb.top, tb.chin))
+            sg = Shot(s0, s1, *frame(a, 6.0, 0.62))
+        else:
+            sg = Shot(s0, s1, *frame(good[0], 6.0, 0.62)) if good else Shot(s0, s1, src_w / 2, src_h / 2, src_h)
+            spans.append((s0 - trim, s1 - trim))
+            fill = Shot(s0, s1, *_fit(sg, src_w, src_h, a_half))
+            top.append(fill)
+            bottom.append(fill)
+        single.append(Shot(s0, s1, *_fit(sg, src_w, src_h, a_full), sg.top, sg.chin))
+    if not pairs:
+        log("оба в кадре: двух людей одновременно нет — обычный кадр")
+        return None
+    shift = lambda xs: [Shot(s.start - trim, s.end - trim, s.cx, s.cy, s.height, s.top, s.chin) for s in xs]  # noqa: E731
+    log(f"оба в кадре: склеек с двумя людьми {pairs}, с одним {len(spans)}")
+    return DuoPlan(shift(top), shift(bottom), shift(single), spans)
 
 
 def _fit(s: Shot, src_w: int, src_h: int, aspect: float) -> tuple[float, float, float]:

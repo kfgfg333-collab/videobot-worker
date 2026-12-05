@@ -24,6 +24,7 @@ class FaceCam:
     face: tuple[int, int, int, int]
     src_w: int
     src_h: int
+    second: "FaceCam | None" = None  # вторая вебка (два стримера + игра)
 
 
 def _sample_frames(
@@ -60,24 +61,38 @@ def _sample_frames(
 
 def _detect_faces(
     frames: list[np.ndarray], model_path: Path, src_w: int, src_h: int
-) -> tuple[list[tuple[float, float, float, float]], list[np.ndarray]]:
+) -> tuple[list[tuple[float, float, float, float]], list[np.ndarray], list]:
     detector = cv2.FaceDetectorYN.create(
         str(model_path), "", (src_w, src_h), score_threshold=0.7
     )
-    detected: list[tuple[float, float, float, float]] = []
-    face_frames: list[np.ndarray] = []
-    for frame in frames:
+    # Все лица всех кадров, сгруппированные по месту: вебка — лицо, которое стоит на месте почти в каждом кадре.
+    # Раньше брали самое крупное лицо кадра: при двух вебках оно прыгало между ними, и «вебка» усреднялась в пустоту.
+    groups: list[list[tuple[int, tuple[float, float, float, float]]]] = []
+    min_side = 0.025 * src_h
+    for n, frame in enumerate(frames):
         h, w = frame.shape[:2]
         detector.setInputSize((w, h))
         _, faces = detector.detect(frame)
-        if faces is None or len(faces) == 0:
-            continue
-        best = max(faces, key=lambda f: float(f[2]) * float(f[3]))
-        fw, fh = float(best[2]), float(best[3])
-        if fw > 0 and fh > 0:
-            detected.append((float(best[0]), float(best[1]), fw, fh))
-            face_frames.append(frame)
-    return detected, face_frames
+        for f in faces if faces is not None else []:
+            box = (float(f[0]), float(f[1]), float(f[2]), float(f[3]))
+            if min(box[2], box[3]) < min_side:
+                continue
+            cx, cy = box[0] + box[2] / 2, box[1] + box[3] / 2
+            for g in groups:
+                gx = float(np.median([b[0] + b[2] / 2 for _, b in g]))
+                gy = float(np.median([b[1] + b[3] / 2 for _, b in g]))
+                gw = float(np.median([b[2] for _, b in g]))
+                if abs(cx - gx) <= 1.2 * gw and abs(cy - gy) <= 1.2 * gw and all(k != n for k, _ in g):
+                    g.append((n, box))
+                    break
+            else:
+                groups.append([(n, box)])
+    groups.sort(key=lambda g: (len(g), float(np.median([b[2] for _, b in g]))), reverse=True)
+    pairs = [[(frames[n], b) for n, b in g] for g in groups]
+    if not groups:
+        return [], [], []
+    main = sorted(groups[0], key=lambda x: x[0])
+    return [b for _, b in main], [frames[n] for n, _ in main], pairs
 
 
 def _find_edge(strip: np.ndarray, axis: int, motion: np.ndarray | None = None,
@@ -249,7 +264,7 @@ def _looks_overlay(box, frames, face_frames, face, src_w: int, src_h: int) -> bo
     return outside > 1.6 * inside + 1.0
 
 
-def detect_facecam(video: Path, samples: int = 12) -> FaceCam | None:
+def detect_facecam(video: Path, samples: int = 20) -> FaceCam | None:
     """Ищет веб-камеру (overlay или fullcam) по кадрам видео."""
     model_path = ROOT / MODEL_REL
     if not model_path.exists():
@@ -261,7 +276,7 @@ def detect_facecam(video: Path, samples: int = 12) -> FaceCam | None:
         log("вебка не найдена — обычная раскладка")
         return None
 
-    detected, face_frames = _detect_faces(frames, model_path, src_w, src_h)
+    detected, face_frames, groups = _detect_faces(frames, model_path, src_w, src_h)
     detected, face_frames = _main_face_cluster(detected, face_frames, src_h)
     if len(detected) * 4 < len(frames):
         log("вебка не найдена — обычная раскладка")
@@ -283,10 +298,60 @@ def detect_facecam(video: Path, samples: int = 12) -> FaceCam | None:
 
     box = _find_overlay_box(face_frames, face, src_w, src_h)
     if not _looks_overlay(box, frames, face_frames, face, src_w, src_h):
-        log("лицо есть, но это не вебка в углу (люди в кадре)")
-        return None
+        # Частое лицо оказалось персонажем игры — вебка может быть следующей по частоте группой
+        found = None
+        for g in groups[1:4]:
+            if len(g) * 4 < len(frames):
+                break
+            fr = [f for f, _ in g]
+            gface = tuple(int(round(float(np.median([b[i] for _, b in g])))) for i in range(4))
+            gbox = _find_overlay_box(fr, gface, src_w, src_h)  # type: ignore[arg-type]
+            if _looks_overlay(gbox, frames, fr, gface, src_w, src_h):
+                found = (gbox, gface)
+                break
+        if found is None:
+            log("лицо есть, но это не вебка в углу (люди в кадре)")
+            return None
+        box, face = found
     log(f"вебка: overlay {box}")
-    return FaceCam(kind="overlay", box=box, face=face, src_w=src_w, src_h=src_h)
+    cam = FaceCam(kind="overlay", box=box, face=face, src_w=src_w, src_h=src_h)  # type: ignore[arg-type]
+    try:
+        cam.second = _second_cam(frames, groups, cam)
+    except Exception as exc:  # noqa: BLE001 — одна вебка тоже хорошо
+        warn(f"поиск второй вебки не удался ({type(exc).__name__}: {exc})")
+    return cam
+
+
+def _second_cam(frames: list[np.ndarray], groups: list, main: FaceCam) -> FaceCam | None:
+    """Вторая вебка: ещё одно лицо того же размера в своём окошке, которое есть почти во всех кадрах."""
+    src_w, src_h = main.src_w, main.src_h
+    bx, by, bw, bh = main.box
+    mf = main.face
+    # Перебираем все группы лиц: персонаж игры тоже бывает частым, но он не в окошке у края и не стоит на месте
+    for g in groups[1:6]:
+        found = [b for _, b in g]
+        with_face = [f for f, _ in g]
+        if len(found) < max(3, 0.3 * len(frames)):
+            continue
+        med = [float(np.median([d[i] for d in found])) for i in range(4)]
+        cx, cy = med[0] + med[2] / 2, med[1] + med[3] / 2
+        if bx - 0.2 * bw <= cx <= bx + 1.2 * bw and by - 0.2 * bh <= cy <= by + 1.2 * bh:
+            continue  # это та же первая вебка
+        if not (0.5 * mf[2] <= med[2] <= 2.0 * mf[2]):
+            continue  # слишком мелкое или крупное лицо — аватарка или игра, а не человек в вебке
+        if np.median([abs(d[0] - med[0]) + abs(d[1] - med[1]) for d in found]) > 0.6 * med[2]:
+            continue  # лицо гуляет по кадру — персонаж, а не вебка
+        face = tuple(int(round(v)) for v in med)
+        box = _find_overlay_box(with_face, face, src_w, src_h)  # type: ignore[arg-type]
+        ix = max(0, min(bx + bw, box[0] + box[2]) - max(bx, box[0]))
+        iy = max(0, min(by + bh, box[1] + box[3]) - max(by, box[1]))
+        if ix * iy > 0.25 * min(bw * bh, box[2] * box[3]):
+            continue
+        if not _looks_overlay(box, frames, with_face, face, src_w, src_h):
+            continue
+        log(f"вторая вебка: {box}")
+        return FaceCam(kind="overlay", box=box, face=face, src_w=src_w, src_h=src_h)  # type: ignore[arg-type]
+    return None
 
 
 def _merge_short_segments(

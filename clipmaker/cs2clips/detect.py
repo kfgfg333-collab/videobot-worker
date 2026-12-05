@@ -23,6 +23,7 @@ class Candidate:
     why: str = ""
     by_text: bool = False  # найден по смыслу, а не по громкости
     index: int = -1
+    forced: bool = False  # момент назвал клиент (таймкод или фраза) — не отсеиваем, делаем первым
 
     @property
     def length(self) -> float:

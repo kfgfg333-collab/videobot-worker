@@ -23,7 +23,8 @@ CLIPMAKER = Path(os.environ.get("CLIPMAKER_DIR", "/workspace/clipmaker"))
 CONFIG = os.environ.get("CLIPMAKER_CONFIG", "config.server.yaml")
 WORK = Path(os.environ.get("WORK_DIR", "/workspace/work"))
 TG_LIMIT = 45 * 1024 * 1024
-URL_RE = re.compile(r"^https?://(?:www\.|m\.|clips\.)?(?:youtube\.com|youtu\.be|twitch\.tv)/\S+$", re.I)
+CLI_LIMIT_SEC = 55 * 60
+URL_RE = re.compile(r"^https?://(?:www\.|m\.|clips\.)?(?:youtube\.com|youtu\.be|twitch\.tv|rutube\.ru|vk\.com|vk\.ru|vkvideo\.ru)/\S+$", re.I)
 
 
 async def _tg_version(src: Path, out_dir: Path) -> Path:
@@ -51,6 +52,8 @@ async def _cli(args: list[str], progress, on_line) -> tuple[int, list[str]]:
         limit=1 << 22)
     tail: list[str] = []
     assert proc.stdout
+    # Зависший запуск не должен вечно держать место на машине: бот через час всё равно вернёт видео
+    killer = asyncio.get_running_loop().call_later(CLI_LIMIT_SEC, lambda: proc.returncode is None and proc.kill())
     try:
         async for raw in proc.stdout:
             line = raw.decode("utf-8", errors="replace").rstrip()
@@ -64,6 +67,7 @@ async def _cli(args: list[str], progress, on_line) -> tuple[int, list[str]]:
                 log.info("%s", line[:300])
         return await proc.wait(), tail
     finally:
+        killer.cancel()
         if proc.returncode is None:
             proc.kill()
 
@@ -93,7 +97,7 @@ async def step_clips(p: dict[str, Any], progress) -> dict[str, Any]:
     """Нарезка. Каждый готовый клип сразу уходит боту через progress.part, не дожидаясь остальных."""
     url = str(p.get("url", "")).strip()
     if not URL_RE.match(url):
-        raise ValueError("Нужна ссылка YouTube или Twitch")
+        raise ValueError("Нужна ссылка YouTube, Twitch, Rutube или VK Видео")
     args = ["run", url, "--force", "--fresh", "--clips", str(max(1, min(10, int(p.get("clips", 5)))))]
     for key, flag in (("length", "--length"), ("layout", "--layout"), ("from", "--from"), ("to", "--to"),
                       ("lang", "--lang")):

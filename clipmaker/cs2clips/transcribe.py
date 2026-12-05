@@ -56,6 +56,50 @@ def _add_cuda_dlls() -> None:
             pass
 
 
+_SLOT = None  # файл-замок места на видеокарте под Whisper (общий для всех процессов сервера)
+
+
+def _take_gpu_slot() -> None:
+    """Не больше CS2CLIPS_ASR_SLOTS заданий держат Whisper на видеокарте одновременно: остальные ждут.
+
+    Каждое задание — свой процесс со своей копией модели; четыре копии рядом с языковой моделью
+    не помещаются в 24 ГБ, и задание падало бы с нехваткой памяти. Замок держится до unload_model();
+    если процесс умрёт, система снимет замок сама.
+    """
+    global _SLOT
+    slots = int(os.environ.get("CS2CLIPS_ASR_SLOTS", "0") or 0)
+    if _SLOT is not None or slots <= 0 or os.name == "nt":
+        return
+    import fcntl
+    import time
+
+    waited = 0.0
+    while True:
+        for i in range(slots):
+            f = open(f"/tmp/cs2clips_asr_{i}.lock", "w")  # noqa: SIM115 — держим открытым, пока занят слот
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _SLOT = f
+                if waited:
+                    log(f"место под распознавание освободилось через {waited:.0f} с")
+                return
+            except OSError:
+                f.close()
+        if not waited:
+            log("распознавание: видеокарта занята другими заказами — жду очереди")
+        time.sleep(1.0)
+        waited += 1.0
+
+
+def _free_gpu_slot() -> None:
+    global _SLOT
+    if _SLOT is not None:
+        try:
+            _SLOT.close()
+        finally:
+            _SLOT = None
+
+
 def _warmup(model) -> None:
     """Реальный прогон: часть ошибок CUDA всплывает только на инференсе."""
     import numpy as np
@@ -91,6 +135,8 @@ def load_model(cfg: Config):
     else:
         devices = [cfg.whisper_device]
 
+    if "cuda" in devices:
+        _take_gpu_slot()
     last_error: Exception | None = None
     for device in devices:
         compute = cfg.compute_type if device == "cuda" else "int8"
@@ -115,6 +161,7 @@ def load_model(cfg: Config):
             last_error = exc
             warn(f"Whisper на {device} не поднялся: {type(exc).__name__}: {exc}")
 
+    _free_gpu_slot()
     raise RuntimeError(f"не удалось загрузить Whisper: {last_error}")
 
 
@@ -300,6 +347,7 @@ def unload_model() -> None:
     import gc
 
     gc.collect()
+    _free_gpu_slot()
     log("Whisper выгружен из памяти")
 
 

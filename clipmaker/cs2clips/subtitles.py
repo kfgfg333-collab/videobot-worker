@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from . import spec
@@ -27,8 +28,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
 
+_NO_GLYPH = re.compile("[\U0001F000-\U0001FAFF☀-➿️‍⬀-⯿\U000E0000-\U000E007F]")
+
+
 def _clean(text: str) -> str:
-    return text.replace("{", "(").replace("}", ")").replace("\n", " ").strip()
+    # Эмодзи в шрифте плашки нет — вместо них были бы пустые квадратики
+    text = _NO_GLYPH.sub("", text)
+    return re.sub(r"\s{2,}", " ", text.replace("{", "(").replace("}", ")").replace("\n", " ")).strip()
 
 
 def _display(text: str) -> str:

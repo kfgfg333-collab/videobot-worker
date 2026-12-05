@@ -72,7 +72,7 @@ def _resolve_mode(
         return _no_cam_mode(cfg)
     if cam.kind != "overlay":
         return "cover"
-    if not cam_timeline:
+    if cam.second is not None or not cam_timeline:
         return "split"
     total = sum(max(0.0, e - s) for s, e, _ in cam_timeline)
     if total <= 0:
@@ -94,7 +94,28 @@ def _split_top_height(cfg: Config) -> int:
 MIN_CAM_SHARE = 0.30  # вебка занимает не меньше 30% высоты кадра
 
 
+def _dual_crops(cfg: Config, cam: FaceCam) -> tuple[int, list[tuple[int, int, int, int]]]:
+    """Две вебки рядом в верхней полосе: высота полосы и вырезки (cw, ch, cx, cy) — левая, правая."""
+    top_h = round(cfg.height * 0.34)
+    top_h -= top_h % 2
+    ar = (cfg.width / 2) / top_h
+    out = []
+    for c in sorted([cam, cam.second], key=lambda c: c.box[0]):  # type: ignore[list-item]
+        bx, by, bw, bh = c.box
+        fx, fy, fw, fh = c.face
+        cw = min(bw, int(round(bh * ar)))
+        ch = min(bh, int(round(cw / ar)))
+        cw, ch = max(2, cw - cw % 2), max(2, ch - ch % 2)
+        cx = max(bx, min(bx + bw - cw, int(round(fx + fw / 2 - cw / 2))))
+        cy = max(by, min(by + bh - ch, int(round(fy + fh / 2 - 0.42 * ch))))
+        out.append((cw, ch, cx, cy))
+    return top_h, out
+
+
 def _cam_crop(cfg: Config, cam: FaceCam) -> tuple[int, int, int, int, int]:
+    if cam.second is not None:
+        top_h, crops = _dual_crops(cfg, cam)
+        return (top_h, *crops[0])
     """Верхняя полоса раскладки «вебка + игра»: (высота полосы, cw, ch, cx, cy вырезки).
 
     Раньше вебку всегда обрезали под полосу 1080x960 (почти квадрат): у вебки 16:9
@@ -184,10 +205,22 @@ def _split_graph(
     bx, by, bw, bh = cam.box
     top_h, cw, ch, cx, cy = _cam_crop(cfg, cam)
     bot_h = h - top_h
-    top_chain = (
-        f"{cam_label}fps={fps},crop={cw}:{ch}:{cx}:{cy},"
-        f"scale={w}:{top_h}:flags=lanczos,unsharp=5:5:0.4:3:3:0.0,setsar=1[top]"
-    )
+    if cam.second is not None:  # два стримера: две вебки рядом
+        _, crops = _dual_crops(cfg, cam)
+        hw = (w // 2) // 2 * 2
+        (aw, ah, ax, ay), (bw2, bh2, bx2, by2) = crops
+        top_chain = (
+            f"{cam_label}fps={fps},split=2[c1][c2];"
+            f"[c1]crop={aw}:{ah}:{ax}:{ay},scale={hw}:{top_h}:flags=lanczos,setsar=1[t1];"
+            f"[c2]crop={bw2}:{bh2}:{bx2}:{by2},scale={w - hw}:{top_h}:flags=lanczos,setsar=1[t2];"
+            f"[t1][t2]hstack=inputs=2,drawbox=x={hw - 3}:y=0:w=6:h={top_h}:color=black@0.85:t=fill,"
+            f"unsharp=5:5:0.4:3:3:0.0[top]"
+        )
+    else:
+        top_chain = (
+            f"{cam_label}fps={fps},crop={cw}:{ch}:{cx}:{cy},"
+            f"scale={w}:{top_h}:flags=lanczos,unsharp=5:5:0.4:3:3:0.0,setsar=1[top]"
+        )
 
     bot_ar = w / bot_h
     gh = src_h
@@ -231,9 +264,8 @@ def _steps(shots, value, default: float) -> str:
     return expr
 
 
-def _people_graph(cfg: Config, shots, src_label: str = "[0:v]", out_label: str = "[base]") -> str:
-    """Кадр по плану режиссёра: у каждого плана своё место и крупность (director.py)."""
-    w, h = cfg.width, cfg.height
+def _crop_steps(cfg: Config, shots, w: int, h: int, src_label: str, out_label: str) -> str:
+    """Окно w×h по плану режиссёра: у каждого плана своё место и крупность."""
     k = lambda s: h / s.height  # noqa: E731 — во сколько раз увеличить
     # Ширину задаём чётной и считаем положение от неё же: иначе соседние планы плывут на пиксель
     scale = _steps(shots, k, 1.0)
@@ -241,6 +273,27 @@ def _people_graph(cfg: Config, shots, src_label: str = "[0:v]", out_label: str =
     y = _steps(shots, lambda s: max(0.0, s.cy * k(s) - h / 2), 0.0)
     return (f"{src_label}fps={cfg.fps},scale=w='trunc(iw*({scale})/2)*2+2':h='trunc(ih*({scale})/2)*2+2':eval=frame:flags=bicubic,"
             f"crop={w}:{h}:x='{x}':y='{y}',setsar=1{out_label}")
+
+
+def _people_graph(cfg: Config, shots, src_label: str = "[0:v]", out_label: str = "[base]") -> str:
+    """Кадр по плану режиссёра: у каждого плана своё место и крупность (director.py)."""
+    return _crop_steps(cfg, shots, cfg.width, cfg.height, src_label, out_label)
+
+
+def _duo_graph(cfg: Config, duo) -> str:
+    """Оба собеседника: левый сверху, правый снизу, тонкая полоса между ними; одного — на весь кадр."""
+    w, h = cfg.width, cfg.height
+    half = (h // 2) // 2 * 2
+    parts = 3 if duo.spans else 2
+    g = (f"[0:v]split={parts}[da][db]{'[ds]' if duo.spans else ''};"
+         f"{_crop_steps(cfg, duo.top, w, half, '[da]', '[dt]')};"
+         f"{_crop_steps(cfg, duo.bottom, w, h - half, '[db]', '[dd]')};"
+         f"[dt][dd]vstack=inputs=2,drawbox=x=0:y={half - 3}:w={w}:h=6:color=black@0.85:t=fill"
+         f"{'[duo]' if duo.spans else '[base]'}")
+    if duo.spans:
+        enable = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in duo.spans)
+        g += f";{_crop_steps(cfg, duo.single, w, h, '[ds]', '[sg]')};[duo][sg]overlay=0:0:enable='{enable}'[base]"
+    return g
 
 
 def _cover_graph(
@@ -317,8 +370,11 @@ def _video_graph(
     mode: LayoutMode | None = None,
     cam_timeline: list[tuple[float, float, bool]] | None = None,
     shots=None,
+    duo=None,
 ) -> str:
     w, h, fps = cfg.width, cfg.height, cfg.fps
+    if duo is not None:
+        return _duo_graph(cfg, duo)
     if shots:
         return _people_graph(cfg, shots)
     amount = 0.08  # насколько сильный «удар» зума
@@ -711,6 +767,7 @@ def render(
     speed: float = 1.0,
     mute: list[tuple[float, float]] | None = None,
     shots=None,
+    duo=None,
 ) -> Path:
     """Собирает вертикальный клип. Время 0 выхода = trim_start исходника."""
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -750,7 +807,7 @@ def render(
         inputs, v_idx, m_idx = build_inputs(with_voice, with_music)
         pulse = _pulse_expr(cfg, peaks) if zoom_on else None
         graph = _video_graph(
-            cfg, src_w, src_h, pulse, cam=cam, mode=mode, cam_timeline=cam_timeline, shots=shots
+            cfg, src_w, src_h, pulse, cam=cam, mode=mode, cam_timeline=cam_timeline, shots=shots, duo=duo
         )
         if pieces:
             cut_v, cut_a = _cut_graph(cfg, pieces, speed)

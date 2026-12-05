@@ -83,6 +83,10 @@ def cmd_run(cfg: Config, args: argparse.Namespace) -> int:
             llm.ensure_server(cfg)
             style, order, cant, got = spec.parse_wish(cfg, wish)
             spec.apply_wish(cfg, order)
+            if "count" in order and order["count"] != cfg.count_per_stream:
+                # Клиенту пишем, сколько клипов будет на самом деле, а не сколько он попросил сверх заказа
+                order["count"] = cfg.count_per_stream
+                got = spec.describe({**order, **style})
             log(f"пожелание: {order} {style}")
             if got:
                 print(f"  ~ {got}", flush=True)
@@ -94,16 +98,13 @@ def cmd_run(cfg: Config, args: argparse.Namespace) -> int:
             die(f"не удалось получить видео: {exc}")
 
         for s in streams:
-            if cfg.range_start is not None and cfg.range_start >= s.duration:
-                die(
-                    f"--from ({cfg.range_start:.0f} с) не меньше длительности видео "
-                    f"({s.duration:.0f} с)"
-                )
-            if cfg.range_end is not None and cfg.range_end > s.duration:
-                die(
-                    f"--to ({cfg.range_end:.0f} с) больше длительности видео "
-                    f"({s.duration:.0f} с)"
-                )
+            # Клиент ошибся с отрезком («до 5:00:00» у часового видео) — режем то, что есть, а не падаем
+            if s.duration and cfg.range_end is not None and cfg.range_end > s.duration:
+                warn(f"отрезок до {cfg.range_end:.0f} с длиннее видео ({s.duration:.0f} с) — беру до конца")
+                cfg.range_end = None
+            if s.duration and cfg.range_start is not None and cfg.range_start >= s.duration - 30:
+                warn(f"отрезок с {cfg.range_start:.0f} с за концом видео ({s.duration:.0f} с) — беру всё видео")
+                cfg.range_start = cfg.range_end = None
 
         pending = [
             s for s in streams if args.force or not state.is_video_processed(s.video_id)

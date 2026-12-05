@@ -792,7 +792,7 @@ def plan_clips(
 
     if any(p.llm_score is not None for p in plans):
         compare(cfg, plans, transcripts)
-    plans.sort(key=lambda p: p.rank, reverse=True)
+    plans.sort(key=lambda p: (p.candidate.forced, p.rank), reverse=True)  # моменты клиента — всегда в отборе
     selected = plans[:limit]
     if os.environ.get("CS2CLIPS_FULL_SCAN") and any(p.llm_score is not None for p in selected):
         polish(cfg, selected, transcripts, ch_patterns)

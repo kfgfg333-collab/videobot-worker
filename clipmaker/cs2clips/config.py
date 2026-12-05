@@ -47,6 +47,7 @@ class Config:
     cta_text: str = ""
     focus: str = ""
     avoid: str = ""
+    moments: tuple = ()  # моменты клиента: ({"at": сек} | {"quote": "фраза"}, ...)
 
     # --- detect ---
     window: float = 60.0
@@ -182,7 +183,7 @@ def load_config(path: Path | None = None) -> Config:
     cfg.prefer_min = num(clips, "prefer_min", 60, "clips")
     cfg.prefer_max = num(clips, "prefer_max", 120, "clips")
     cfg.framing = str(clips.get("framing", "auto"))
-    if cfg.framing not in ("auto", "split", "full", "pad_blur", "cover"):
+    if cfg.framing not in ("auto", "split", "full", "pad_blur", "cover", "duo"):
         die("clips.framing: допустимо 'auto', 'split', 'full', 'pad_blur' или 'cover'")
     cfg.no_cam_layout = str(clips.get("no_cam_layout", "full"))
     if cfg.no_cam_layout not in ("full", "blur"):

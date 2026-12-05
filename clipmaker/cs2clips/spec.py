@@ -33,9 +33,9 @@ STYLE: dict[str, tuple[str, Any, str]] = {
     "music": ("bool", None, "фоновая музыка"),
     "music_mood": ("enum", ("tense", "hype", "funny", "epic", "chill"), "настроение музыки"),
     "music_db": ("num", (-40, -8), "громкость музыки относительно речи: -26 обычная, -18 громче, -34 тише"),
-    "framing": ("enum", ("auto", "split", "full", "cover", "pad_blur"),
+    "framing": ("enum", ("auto", "split", "full", "cover", "pad_blur", "duo"),
                 "кадр: split — вебка сверху, видео снизу; full — видео на весь экран; cover — на весь экран по лицу; "
-                "pad_blur — видео целиком, размытый фон сверху и снизу"),
+                "pad_blur — видео целиком, размытый фон сверху и снизу; duo — оба собеседника сразу (один сверху, другой снизу)"),
     "zoom": ("num", (1.0, 1.6), "увеличение видео в раскладке pad_blur"),
     "split_ratio": ("num", (0.35, 0.6), "доля вебки в раскладке split"),
     "aspect": ("enum", tuple(ASPECTS), "формат кадра"),
@@ -60,6 +60,8 @@ WISH: dict[str, tuple[str, Any, str]] = {
     "avoid": ("str", 200, "чего в клипах быть не должно"),
     "range_from": ("time", None, "брать видео начиная с этого времени (чч:мм:сс)"),
     "range_to": ("time", None, "брать видео до этого времени (чч:мм:сс)"),
+    "moment_at": ("time", None, "КОНКРЕТНЫЙ момент, который клиент хочет в клипе (таймкод; не путать с «с … до …»)"),
+    "moment_quote": ("str", 200, "фраза, которую клиент помнит из нужного момента (может быть неточной) — его словами"),
     "language": ("enum", ("auto", "ru", "en", "uk", "kk", "es", "de", "fr", "it", "pt", "tr"), "язык речи в видео"),
 }
 EDIT: dict[str, tuple[str, Any, str]] = {
@@ -153,10 +155,10 @@ LABEL = {"subs": "субтитры", "subs_color": "цвет субтитров"
          "brightness": "яркость", "contrast": "контраст", "saturation": "насыщенность", "volume_db": "громкость",
          "mirror": "отражение", "progress_bar": "полоса прогресса", "censor": "мат заглушён", "watermark_text": "подпись",
          "cta_text": "надпись в конце", "count": "клипов", "min_len": "не короче", "max_len": "не длиннее", "focus": "ищу",
-         "avoid": "без", "range_from": "с", "range_to": "до", "language": "язык", "start_earlier": "начало раньше на", "cut_start": "срезано в начале",
+         "avoid": "без", "range_from": "с", "range_to": "до", "language": "язык", "moments": "ваши моменты", "start_earlier": "начало раньше на", "cut_start": "срезано в начале",
          "end_later": "конец позже на", "cut_end": "срезано в конце", "start_at": "начало", "end_at": "конец", "target_len": "длина", "drop": "вырезано фраз",
          "replace": "исправлено слов", "hook": "текст плашки", "title": "название", "description": "описание", "tags": "теги"}
-NAMES = {"split": "вебка сверху", "full": "на весь экран", "cover": "на весь экран по лицу", "pad_blur": "размытый фон", "auto": "авто",
+NAMES = {"duo": "оба в кадре", "split": "вебка сверху", "full": "на весь экран", "cover": "на весь экран по лицу", "pad_blur": "размытый фон", "auto": "авто",
          "top": "сверху", "middle": "по центру", "bottom": "снизу", "off": "выключена", "normal": "обычная", "tight": "плотная",
          "tense": "напряжённая", "hype": "заводная", "funny": "смешная", "epic": "эпичная", "chill": "спокойная",
          "#FFD400": "жёлтый", "#FF3B30": "красный", "#34C759": "зелёный", "#32ADE6": "голубой", "#FF2D92": "розовый",
@@ -172,6 +174,9 @@ def describe(changes: dict[str, Any]) -> str:
     for k, v in changes.items():
         name = LABEL.get(k)
         if not name:
+            continue
+        if k == "moments":
+            out.append("ваши моменты: " + ", ".join(hhmmss(m["at"]) if "at" in m else f"«{m['quote'][:40]}»" for m in v))
             continue
         if k == "censor":
             out.append("мат заглушён" if v else "мат без цензуры")
@@ -237,6 +242,8 @@ def apply_wish(cfg: Config, wish: dict[str, Any]) -> None:
     if wish.get("language"):
         cfg.language = wish["language"]
     cfg.focus, cfg.avoid = wish.get("focus", ""), wish.get("avoid", "")
+    # Названных моментов не больше, чем клипов в заказе (в пробе — два)
+    cfg.moments = tuple(wish.get("moments") or ())[: cfg.count_per_stream]
 
 
 # ---------------------------------------------------------------- разговор с моделью
@@ -257,8 +264,11 @@ RULES = (
     "одна просьба — обычно одно поле. Если просьба общая («сделай красиво») — changes пустой.\n"
     "Примеры: «субтитры жёлтые» → subs_color #FFD400; «выделяй слова красным» → subs_accent #FF3B30; «без музыки» → music false; «музыка громкая, мешает, сделай тише» → music_db -34; «музыку погромче» → music_db -18; "
     "«субтитры побольше» → subs_size 1.3; «ускорь немного» → speed 1.15; «без вебки, на весь экран» → framing full; "
+    "«чтобы были видны оба / оба собеседника в кадре / двое сразу» → framing duo; "
     "«чёрно-белое» → saturation 0; «квадрат» → aspect 1:1; «по одному слову» → subs_words 1; «запикай мат» → censor true; "
     "«с 10 минуты» → range_from 00:10:00; «до 40 секунд» → max_len 40; «убери заголовок» → hook_on false; "
+    "«момент на 1:23:40» → moment_at 01:23:40; «где он говорит типа "
+    "я в шоке с этой игры» → moment_quote я в шоке с этой игры; "
     "«внизу мой ник @abc» → watermark_text @abc; «в конце напиши подпишись» → cta_text Подпишись.\n"
     "Цвета: жёлтый #FFD400, красный #FF3B30, зелёный #34C759, голубой #32ADE6, розовый #FF2D92, фиолетовый #AF52DE, белый #FFFFFF, "
     "оранжевый #FF8A1F.\n"
@@ -284,10 +294,41 @@ def _cant(data: dict) -> str:
     return "" if text.lower().strip(" .-") in ("", "нет", "none", "null", "-") else text[:300]
 
 
+_TC = re.compile(r"(?<![\d:])(\d{1,2}:\d{2}:\d{2}|\d{1,3}:\d{2})(?![\d:])")
+
+
+def client_moments(text: str, wish: dict[str, Any]) -> list[dict[str, Any]]:
+    """Моменты, которые клиент назвал сам: таймкоды (кроме «с … до …») и фраза, которую он помнит."""
+    out: list[dict[str, Any]] = []
+    ranges = {wish.get("range_from"), wish.get("range_to")}
+    for m in _TC.finditer(text):
+        before = text[max(0, m.start() - 6):m.start()].lower()
+        if re.search(r"(?:^|\s)(?:с|со|от|до|по)\s*$", before):
+            continue  # это границы отрезка, а не момент
+        try:
+            t = float(parse_timecode(m.group(1)))
+        except ValueError:
+            continue
+        if t in ranges or any(abs(t - o.get("at", -1e9)) < 20 for o in out):
+            continue
+        out.append({"at": t})
+    if wish.get("moment_at") is not None and wish["moment_at"] not in ranges \
+            and all(abs(wish["moment_at"] - o.get("at", -1e9)) >= 20 for o in out):
+        out.append({"at": float(wish["moment_at"])})
+    quote = ""
+    if m := re.search(r"[«\"“„']([^«»\"“”„']{6,200})[»\"”']", text):
+        quote = m.group(1)
+    quote = quote or str(wish.get("moment_quote") or "")
+    quote = re.sub(r"\s+", " ", quote).strip(" .,!?")
+    if len(quote) >= 6 and not _TC.search(quote):
+        out.append({"quote": quote[:200]})
+    return out[:10]
+
+
 def plain_numbers(text: str) -> dict[str, Any]:
     """Количество и длина, написанные цифрами: их модель иногда теряет среди других просьб."""
     low, out = text.lower().replace(",", "."), {}
-    if m := re.search(r"(\d{1,2})\s*(?:штук\w*|шт\.?)?\s*(?:клип|видео|ролик|момент|shorts|шортс)", low):
+    if m := re.search(r"(?<!\d)(\d{1,4})\s*(?:штук\w*|шт\.?)?\s*(?:клип|видео|ролик|момент|shorts|шортс)", low):
         out["count"] = max(1, min(10, int(m.group(1))))
     elif m := re.search(r"(один|два|две|три|четыре|пять)\s+(?:клип|ролик|момент)", low):
         out["count"] = {"один": 1, "два": 2, "две": 2, "три": 3, "четыре": 4, "пять": 5}[m.group(1)]
@@ -319,6 +360,11 @@ def parse_wish(cfg: Config, text: str) -> tuple[dict[str, Any], dict[str, Any], 
         return {}, {}, "не получилось разобрать пожелание, сделал как обычно", ""
     style, wish = clean(data.get("changes"), STYLE), clean(data.get("changes"), WISH)
     wish = {**wish, **plain_numbers(text)}
+    moments = client_moments(text, wish)
+    for k in ("moment_at", "moment_quote"):
+        wish.pop(k, None)
+    if moments:
+        wish["moments"] = moments
     if style.get("music") is False:
         style.pop("music_mood", None)
     return style, wish, _cant(data), describe({**wish, **style})

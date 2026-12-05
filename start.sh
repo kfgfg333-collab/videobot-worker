@@ -15,6 +15,8 @@ export CLIPMAKER_DIR=$HERE/clipmaker
 export HF_HUB_DISABLE_XET=1 HF_HUB_ENABLE_HF_TRANSFER=1
 # Ускорение нарезки: 3 запроса к LLM сразу, 4 клипа готовятся одновременно (пакетный Whisper выключен: он режет речь кусками по 30 с)
 export CS2CLIPS_FULL_SCAN=1 CS2CLIPS_WHISPER_WORKERS=2 CS2CLIPS_LLM_KEEP=10m CS2CLIPS_LLM_PARALLEL=3 CS2CLIPS_CLIP_PARALLEL=4
+# 4 заказа сразу: Whisper держат не больше двух (иначе не хватит видеопамяти), остальные ждут своей очереди
+export CLIPS_PARALLEL=${CLIPS_PARALLEL:-4} CS2CLIPS_ASR_SLOTS=${CS2CLIPS_ASR_SLOTS:-2}
 export PATH="$HOME/.deno/bin:$PATH"
 # В лёгком образе нет системных cuBLAS/cuDNN: Whisper берёт их из пакетов Python (ставит provision.sh)
 SP=$(python -c "import site;print(site.getsitepackages()[0])")
@@ -41,7 +43,7 @@ echo "== Ollama"
 command -v ollama >/dev/null || curl -fsSL https://ollama.com/install.sh | sh
 export CLIPS_LLM=$(python -c "import yaml;print(yaml.safe_load(open('$CLIPMAKER_DIR/config.server.yaml'))['llm']['model'])")
 if ! curl -sf http://127.0.0.1:11435/api/tags >/dev/null; then
-  OLLAMA_HOST=127.0.0.1:11435 OLLAMA_MODELS=$CLIPMAKER_DIR/models/ollama OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:-30s} OLLAMA_NUM_PARALLEL=3 nohup ollama serve > "$WS/ollama.log" 2>&1 &
+  OLLAMA_HOST=127.0.0.1:11435 OLLAMA_MODELS=$CLIPMAKER_DIR/models/ollama OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:-30s} OLLAMA_NUM_PARALLEL=${OLLAMA_NUM_PARALLEL:-4} OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=${OLLAMA_KV_CACHE_TYPE:-q8_0} nohup ollama serve > "$WS/ollama.log" 2>&1 &
   for i in $(seq 1 60); do curl -sf http://127.0.0.1:11435/api/tags >/dev/null && break; sleep 1; done
 fi
 

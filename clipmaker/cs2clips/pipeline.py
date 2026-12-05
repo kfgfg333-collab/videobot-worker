@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -56,7 +57,9 @@ VOICE_DELAY = 0.25
 
 
 def _work_dir(cfg: Config, stream: StreamInfo) -> Path:
-    path = cfg.work / stream.slug
+    # На сервере одно видео могут прислать двое одновременно — у каждого запуска своя папка
+    uniq = f"_{os.getpid()}" if os.environ.get("CS2CLIPS_UNIQUE") else ""
+    path = cfg.work / f"{stream.slug}{uniq}"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -175,6 +178,92 @@ def _merge_moments(cfg: Config, found, peaks: list[Candidate], features, duratio
     return out
 
 
+def _norm_words(text: str) -> list[str]:
+    """Слова для нечёткого сравнения: без регистра и знаков, «ё» как «е», окончания отрезаны (первые 5 букв)."""
+    return [w[:5] for w in re.findall(r"[a-zа-я0-9]+", text.lower().replace("ё", "е")) if len(w) > 1]
+
+
+def find_quote(cfg: Config, full: list[Segment], quote: str) -> tuple[float, float] | None:
+    """Где в видео сказано то, что клиент помнит примерно: (начало, конец) фразы или None."""
+    import difflib
+
+    filler = {"где", "когда", "типа", "вроде", "говор", "сказа", "сказ", "говит", "момен", "кусок", "место", "что-т",
+              "что", "то", "там", "тот", "этот", "про", "как", "приме", "помню", "помни", "кажет", "он", "она", "они",
+              "ну", "вот", "был", "была", "было", "где-т", "фразу", "фраза", "слова"}
+    q = [w for w in _norm_words(quote) if w not in filler] or _norm_words(quote)
+    if not q:
+        return None
+    words = [(w.start, w.end, n) for s in full for w in (s.words or []) for n in _norm_words(w.text)[:1]]
+    if not words:
+        return None
+    qset, n = set(q), len(q)
+    win = max(4, int(n * 1.6) + 2)
+    scored: list[tuple[float, int]] = []
+    for i in range(0, max(1, len(words) - win + 1)):
+        chunk = [w[2] for w in words[i:i + win]]
+        hit = len(qset & set(chunk)) / len(qset)
+        if hit < 0.34:
+            continue
+        order = difflib.SequenceMatcher(None, q, chunk).ratio()
+        scored.append((hit * 0.7 + order * 0.3, i))
+    if not scored:
+        return None
+    scored.sort(reverse=True)
+    top: list[tuple[float, int]] = []
+    for sc, i in scored:
+        if all(abs(i - j) > win for _, j in top):
+            top.append((sc, i))
+        if len(top) >= 5:
+            break
+    best = top[0][1]
+    if len(top) > 1 and llm_mod.available(cfg):
+        # Клиент пересказывает своими словами: из нескольких похожих мест выбирает модель по смыслу
+        def ctx(i: int) -> str:
+            a, b = words[i][0] - 8, words[min(len(words) - 1, i + win)][1] + 8
+            return " ".join(s.text.strip() for s in full if s.end >= a and s.start <= b)[:500]
+        variants = "\n".join(f"{k + 1}. {ctx(i)}" for k, (_, i) in enumerate(top))
+        data = llm_mod._ask(cfg, f"Клиент помнит из видео фразу (примерно, не дословно): «{quote}».\n"
+                                 f"Какой отрывок — это тот самый момент?\n{variants}\nОтветь JSON {{\"n\": номер}}.",
+                            schema={"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}},
+                            temperature=0.0, num_predict=20)
+        try:
+            k = int((data or {}).get("n")) - 1
+            if 0 <= k < len(top):
+                best = top[k][1]
+        except (TypeError, ValueError):
+            pass
+    elif top[0][0] < 0.5:
+        return None
+    hits = [w for w in words[best:best + win] if w[2] in qset] or words[best:best + win]
+    return hits[0][0], hits[-1][1]
+
+
+def _client_candidates(cfg: Config, full: list[Segment] | None, features, base: float, span: float) -> list[Candidate]:
+    """Моменты, которые назвал клиент, — обязательные кандидаты."""
+    out: list[Candidate] = []
+    for m in cfg.moments or ():
+        if "at" in m:
+            t = float(m["at"])
+            if not (base <= t <= base + span):
+                warn(f"таймкод {hhmmss(t)} за пределами видео — пропускаю")
+                continue
+            out.append(Candidate(start=max(base, t - 20), end=min(base + span, t + 25), peak=t, score=10.0,
+                                 audio_score=0.5, chat_score=0.0, why="момент, который назвал клиент", forced=True))
+        elif m.get("quote"):
+            if not full:
+                warn("фразу клиента искать не в чем: нет полной расшифровки")
+                continue
+            got = find_quote(cfg, full, m["quote"])
+            if got is None:
+                warn(f"фраза «{m['quote'][:60]}» в видео не найдена")
+                continue
+            a, b = got
+            log(f"фраза клиента найдена на {hhmmss(a)}")
+            out.append(Candidate(start=max(base, a - 4), end=b + 4, peak=(a + b) / 2, score=10.0, audio_score=0.5,
+                                 chat_score=0.0, by_text=True, why="фраза, которую назвал клиент", forced=True))
+    return out
+
+
 def _slice_transcripts(cfg: Config, full: list[Segment], candidates: list[Candidate], audio_path: Path, base: float, upper: float, work: Path):
     import copy
 
@@ -213,7 +302,9 @@ def visual_recipes(cfg: Config, stream: StreamInfo, features, heat, base: float,
     z = (z - z.min()) / max(1e-6, float(z.max() - z.min()))
     n = int(length)
     total = np.convolve(z + 1.6 * h, np.ones(n) / n, "valid") if len(z) > n else np.array([1.0])
-    picked: list[int] = []
+    # Таймкоды клиента — первыми (момент начинается чуть раньше названной секунды)
+    picked: list[int] = [int(max(0, min(len(total) - 1, m["at"] - base - length / 3)))
+                         for m in (cfg.moments or ()) if "at" in m and base <= m["at"] <= base + span]
     for i in np.argsort(total)[::-1]:
         if all(abs(int(i) - p) >= n + 1 for p in picked):
             picked.append(int(i))
@@ -492,12 +583,16 @@ def process_stream(
     base = r_start if has_range else 0.0
     span = (r_end if has_range else stream.duration) - base
     full = None
-    # Целиком слушаем до 3,5 часов речи: дольше — только громкие места
-    if os.environ.get("CS2CLIPS_FULL_SCAN") and speech is not None and span <= 4.5 * 3600 and llm_mod.available(cfg):
+    quotes = any(m.get("quote") for m in cfg.moments or ())
+    # Целиком слушаем до 3,5 часов речи: дольше — только громкие места. Фразу клиента без полного текста не найти.
+    if (os.environ.get("CS2CLIPS_FULL_SCAN") or quotes) and speech is not None and span <= 4.5 * 3600 and llm_mod.available(cfg):
         full = _transcribe_all(cfg, audio_path, speech, span, base, candidates, work)
         unload_model()
         log("этап: ищу сильные моменты по смыслу")
         candidates = _merge_moments(cfg, llm_mod.scan_moments(cfg, full), candidates, features, stream.duration)
+    if cfg.moments:
+        forced = _client_candidates(cfg, full, features, base, span)
+        candidates = forced + [c for c in candidates if all(c.end < f.start - 5 or c.start > f.end + 5 for f in forced)]
     for position, cand in enumerate(candidates):
         cand.index = position
     if full is None:
@@ -543,6 +638,14 @@ def process_stream(
         new_start, new_end, source = choose_bounds(
             cfg, cand, transcripts.get(cand.index, []), features
         )
+        if cand.forced:
+            # Секунда, которую назвал клиент, обязана быть в клипе: начинаем с фразы перед ней
+            segs = transcripts.get(cand.index, [])
+            before = [s.start for s in segs if s.start <= cand.peak - 1.0]
+            if new_start > cand.peak - 1.0:
+                new_start = max(before) if before and cand.peak - max(before) < 12 else cand.peak - 3.0
+            if new_end < cand.peak + 4.0:
+                new_end = max(new_end, new_start + cfg.min_len, cand.peak + 8.0)
         cand.start, cand.end = _fill_length(cfg, transcripts.get(cand.index, []), new_start, new_end)
         bounds_sources[cand.index] = source
 
@@ -555,7 +658,7 @@ def process_stream(
             _bounds(cand)
 
     candidates = [
-        c for c in candidates if not state.used_window(stream.video_id, c.start, c.end)
+        c for c in candidates if c.forced or not state.used_window(stream.video_id, c.start, c.end)
     ]
     candidates = _dedup_overlaps(candidates, max_overlap=15.0)
 
@@ -564,7 +667,9 @@ def process_stream(
     usable = []
     for cand in candidates:
         inside = _inside(transcripts.get(cand.index, []), cand.start, cand.end)
-        if cand.index in recurring:
+        if cand.forced:
+            usable.append(cand)  # момент выбрал клиент — не спорим
+        elif cand.index in recurring:
             log(
                 f"окно {cand.start:.0f} c отброшено: та же фраза звучит в другом месте стрима "
                 f"(реклама/заставка)"
@@ -606,21 +711,23 @@ def process_stream(
     eligible: list[dict] = []
     for plan in plans:
         cand = plan.candidate
-        if plan.rank < 3.0:
-            log(f"момент {cand.start:.0f}: низкая оценка ({plan.rank:.1f}) — пропуск")
-            continue
-        if state.used_window(stream.video_id, cand.start, cand.end):
-            continue
-        said = pace_mod.build(_relative_words(transcripts.get(cand.index, []), cand.start, cand.end),
-                              cand.end - cand.start, "tight").duration
-        words_n = sum(len(s.words) for s in _inside(transcripts.get(cand.index, []), cand.start, cand.end))
-        if os.environ.get("CS2CLIPS_FULL_SCAN") and (words_n < 30 or said < min(14.0, cfg.min_len * 0.5)):
-            log(f"момент {cand.start:.0f}: мало живой речи ({words_n} слов, {said:.0f} c) — пропуск")
-            continue
+        if not cand.forced:
+            if plan.rank < 3.0:
+                log(f"момент {cand.start:.0f}: низкая оценка ({plan.rank:.1f}) — пропуск")
+                continue
+            if state.used_window(stream.video_id, cand.start, cand.end):
+                continue
+            said = pace_mod.build(_relative_words(transcripts.get(cand.index, []), cand.start, cand.end),
+                                  cand.end - cand.start, "tight").duration
+            words_n = sum(len(s.words) for s in _inside(transcripts.get(cand.index, []), cand.start, cand.end))
+            if os.environ.get("CS2CLIPS_FULL_SCAN") and (words_n < 30 or said < min(14.0, cfg.min_len * 0.5)):
+                log(f"момент {cand.start:.0f}: мало живой речи ({words_n} слов, {said:.0f} c) — пропуск")
+                continue
         recipe = make_recipe(cfg, stream, plan, transcripts, features, bounds_sources.get(cand.index, "heuristic"))
         recipe["style"] = dict(style or {})
+        recipe["forced"] = cand.forced
         eligible.append(recipe)
-
+    eligible.sort(key=lambda r: not r.get("forced"))  # моменты клиента — первыми
     if not eligible:
         eligible = visual_recipes(cfg, stream, features, heat, base, span, audio_path, work, style)
     total = min(cfg.count_per_stream, len(eligible))
@@ -786,6 +893,34 @@ def _fix_words(words: list[Word], replace: list[dict]) -> list[Word]:
     return words
 
 
+def _hook_y(cfg: Config, hook: str, hook_dur: float, lay, cam, shots, duo, subs_y: int) -> int:
+    """Где поставить плашку: там, где её не закрывает ни одно лицо первых секунд (любая раскладка)."""
+    from .render import _cam_crop
+
+    h = cfg.height
+    faces: list[tuple[float, float]] = []
+    preferred = lay.hook_y
+    if duo is not None:
+        half = (h // 2) // 2 * 2
+        faces = director.faces_out(duo.top, half, hook_dur) + director.faces_out(duo.bottom, h - half, hook_dur, half)
+        preferred = half
+    elif shots:
+        faces = director.faces_out(shots, h, hook_dur)
+        preferred = director.hook_place(shots, h, subs_y, hook_dur)
+    elif cam is not None:
+        fy, fh = cam.face[1], cam.face[3]
+        if lay.mode in ("split", "switch"):
+            top_h, _cw, ch, _cx, cy = _cam_crop(cfg, cam)
+            k = top_h / max(1, ch)
+        else:  # вебка/камера на весь кадр
+            ch = min(cam.src_h, int(round(cam.src_w * h / cfg.width)))
+            cy, k = (cam.src_h - ch) / 2, h / max(1, ch)
+        a, b = (fy - cy) * k, (fy + fh - cy) * k
+        faces = [(a - 0.35 * (b - a), b + 0.2 * (b - a))]
+    lines = max(1, len(subtitles._wrap(hook, max_chars=17, max_lines=4))) if hook else 2
+    return director.safe_hook_y(h, faces, lines, subs_y, preferred, cfg.hook_size)
+
+
 def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str] | None = None) -> Path:
     """Скачивает участок и собирает клип по рецепту."""
     used_music = used_music if used_music is not None else set()
@@ -839,8 +974,16 @@ def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str]
             warn(f"поиск вебки не удался ({type(exc).__name__}: {exc})")
 
     shots = None
+    duo = None
     scene_cuts: list[float] = []
-    if cfg.framing in ("auto", "cover") and (cam is None or cam.kind == "fullcam") and cfg.width <= cfg.height:
+    people_ok = (cam is None or cam.kind == "fullcam") and cfg.width <= cfg.height
+    if cfg.framing == "duo" and people_ok:
+        try:
+            duo = director.plan_duo(segment, src_w, src_h, trim, src_dur, cfg.width, cfg.height)
+            scene_cuts = [c - trim for c in director.find_cuts(segment)] if duo else []
+        except Exception as exc:  # noqa: BLE001
+            warn(f"раскладка «оба в кадре» не построилась ({type(exc).__name__}: {exc})")
+    if duo is None and cfg.framing in ("auto", "cover", "duo") and people_ok:
         try:
             shots = director.plan(segment, src_w, src_h, words, trim, src_dur, cfg.width / cfg.height)
             scene_cuts = [c - trim for c in director.find_cuts(segment)] if shots else []
@@ -855,6 +998,9 @@ def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str]
         duration = tm.duration
     if src_dur - duration * cfg.speed > 0.5:
         log(f"вырезано пустоты: {src_dur - duration * cfg.speed:.1f} c, осталось {duration:.1f} c")
+    if duo is not None:
+        moved = lambda xs: [director.Shot(tm.at(s.start), tm.at(s.end), s.cx, s.cy, s.height, s.top, s.chin) for s in xs]  # noqa: E731
+        duo = director.DuoPlan(moved(duo.top), moved(duo.bottom), moved(duo.single), [(tm.at(a), tm.at(b)) for a, b in duo.spans])
     if shots:
         shots = director.align([director.Shot(tm.at(s.start), tm.at(s.end), s.cx, s.cy, s.height, s.top, s.chin) for s in shots],
                                [tm.at(a) for a, _ in tm.pieces[1:]], [tm.at(c) for c in scene_cuts]) or None
@@ -890,8 +1036,9 @@ def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str]
         cam_share = 1.0
 
     lay = layout(cfg, src_w, src_h, cam, cam_timeline=timeline)
-    lay.people = bool(shots)
-    hook_y = director.hook_place(shots, cfg.height, lay.subs_y, hook_dur) if shots else lay.hook_y
+    lay.people = bool(shots or duo)
+    subs_y = cfg.height // 2 if duo is not None else lay.subs_y  # «оба в кадре»: субтитры на стыке половин
+    hook_y = _hook_y(cfg, hook, hook_dur, lay, cam, shots, duo, subs_y)
     ass_path = subtitles.build(
         cfg,
         workdir / "subs.ass",
@@ -901,9 +1048,9 @@ def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str]
         words=words if cfg.subs_enabled else [],
         channel=stream.channel,
         hook_y=hook_y,
-        subs_y=lay.subs_y,
+        subs_y=subs_y,
         mode=lay.mode,
-        people=bool(shots),
+        people=bool(shots or duo),
     )
 
     mood = (recipe.get("style") or {}).get("music_mood") or recipe["mood"]
@@ -945,6 +1092,7 @@ def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str]
         speed=tm.speed,
         mute=mute,
         shots=shots,
+        duo=duo,
     )
     recipe = {**recipe, "segments": [[round(x.start, 2), round(x.end, 2), x.speaker, x.text,
                                       [[round(w.start, 2), round(w.end, 2), w.text] for w in x.words]] for x in segments],
@@ -955,7 +1103,7 @@ def render_recipe(cfg: Config, recipe: dict, workdir: Path, used_music: set[str]
         "source_title": stream.title,
         "source_url": stream.url,
         "platform": stream.platform,
-        "layout": "people" if shots else lay.mode,
+        "layout": "duo" if duo is not None else "people" if shots else lay.mode,
         "cam_share": round(cam_share, 3),
         "bounds_source": recipe.get("bounds_source"),
         "start": round(c_start, 2),
