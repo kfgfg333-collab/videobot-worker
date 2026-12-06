@@ -91,8 +91,20 @@ def _ydl_opts(**extra) -> dict:
     cookies = os.environ.get("CS2CLIPS_COOKIES")
     if cookies and Path(cookies).exists():
         opts["cookiefile"] = cookies
+    if _FALLBACK.get("no_cookies"):
+        opts.pop("cookiefile", None)
+        opts.pop("cookiesfrombrowser", None)
+    if _FALLBACK.get("clients"):
+        opts["extractor_args"] = {"youtube": {"player_client": list(_FALLBACK["clients"])}}
     opts.update(extra)
     return opts
+
+
+# Запасные способы, если YouTube отдал машине только сториборды («Requested format is not available»):
+# выбранный способ запоминается и используется дальше для звука и отрезков этого же запуска.
+_FALLBACK: dict = {}
+_FALLBACKS = ({"no_cookies": True}, {"clients": ("tv", "web_safari", "mweb")},
+              {"no_cookies": True, "clients": ("tv", "web_safari", "mweb")})
 
 
 def _require_ytdlp() -> None:
@@ -139,8 +151,19 @@ def _platform(info: dict) -> str:
 def video_to_stream(url: str) -> StreamInfo:
     """Полные метаданные одного видео/записи стрима → StreamInfo (YouTube и Twitch VOD)."""
     _require_ytdlp()
-    with yt_dlp.YoutubeDL(_ydl_opts(skip_download=True)) as ydl:
-        info = ydl.extract_info(url, download=False)
+    info = None
+    for attempt in (None, *_FALLBACKS):
+        if attempt is not None:
+            _FALLBACK.clear()
+            _FALLBACK.update(attempt)
+            log(f"YouTube не отдал форматы, пробую иначе: {attempt}")
+        try:
+            with yt_dlp.YoutubeDL(_ydl_opts(skip_download=True)) as ydl:
+                info = ydl.extract_info(url, download=False)
+            break
+        except Exception as exc:  # noqa: BLE001
+            if "format is not available" not in str(exc) or attempt is _FALLBACKS[-1]:
+                raise
     if info.get("_type") == "playlist":
         entries = [e for e in (info.get("entries") or []) if e]
         if not entries:
