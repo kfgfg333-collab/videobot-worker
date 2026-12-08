@@ -20,7 +20,7 @@ YCbCr Matrix: TV.709
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Sub,{font},{sub_size},{text},{text},{dark},{dark},-1,0,0,0,100,100,1,0,1,{sub_outline},0,2,{sub_margin},{sub_margin},50,1
 Style: SubOther,{font},{other_size},{other_col},{other_col},{dark},{dark},0,-1,0,0,100,100,1,0,1,{other_outline},0,2,{sub_margin},{sub_margin},50,1
-Style: Hook,{font},{hook_size},&H00FFFFFF,&H00FFFFFF,{hook_box},{hook_box},-1,0,0,0,100,100,0,0,3,20,0,8,60,60,60,1
+Style: Hook,{font},{hook_size},&H00FFFFFF,&H00FFFFFF,{hook_box},{hook_box},-1,0,0,0,100,100,0,0,{hook_border},8,60,60,60,1
 Style: Mark,{font},40,&H00DDDDDD,&H000000FF,&H00101010,&H80000000,-1,0,0,0,100,100,2,0,1,4,1,2,40,40,20,1
 
 [Events]
@@ -135,6 +135,10 @@ def build(
     dark_col = ass_color(cfg.style_dark)
     accent_col = ass_color(cfg.style_accent)
     hook_box_col = ass_color(cfg.style_dark, alpha=38)  # плашка ~15% прозрачности
+    # Без фона: буквы с тёмной обводкой и лёгкой тенью вместо подложки
+    hook_border = "3,20,0" if cfg.hook_box else "1,7,3"
+    if not cfg.hook_box:
+        hook_box_col = ass_color(cfg.style_dark)
     accent_tag = r"{\c" + accent_col + r"&}"
     white_tag = r"{\c" + text_col + r"&}"
     lines: list[str] = [
@@ -152,6 +156,7 @@ def build(
             text=text_col,
             dark=dark_col,
             hook_box=hook_box_col,
+            hook_border=hook_border,
         )
     ]
 
@@ -160,7 +165,10 @@ def build(
     if hook_lines:
         cleaned = [_clean(line) for line in hook_lines]
         # Первая строка — цветом акцента, остальные белым (стиль Hook).
-        cleaned[0] = accent_tag + cleaned[0] + r"{\c&H00FFFFFF&}"
+        if cfg.hook_color:  # клиент выбрал цвет плашки — весь текст им
+            cleaned[0] = r"{\c" + ass_color(cfg.hook_color) + r"&}" + cleaned[0]
+        else:
+            cleaned[0] = accent_tag + cleaned[0] + r"{\c&H00FFFFFF&}"
         text = r"\N".join(cleaned)
         start = 0.0
         end = max(1.2, min(duration - 0.1, hook_dur))

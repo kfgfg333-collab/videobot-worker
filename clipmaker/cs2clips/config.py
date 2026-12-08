@@ -28,6 +28,8 @@ class Config:
     quality: int = 1080
     subs_enabled: bool = True
     hook_enabled: bool = True
+    hook_color: str = ""  # цвет текста плашки; пусто — акцент + белый
+    hook_box: bool = True  # тёмная подложка под плашкой
     range_start: float | None = None
     range_end: float | None = None
 

@@ -198,6 +198,7 @@ def _ask(
     system: str | None = None,
     temperature: float = 0.5,
     num_predict: int = 850,
+    timeout: int | None = None,
 ) -> dict | None:
     payload = {
         "model": cfg.llm_model,
@@ -217,7 +218,7 @@ def _ask(
         },
     }
     try:
-        response = _api(cfg, "/api/generate", payload)
+        response = _api(cfg, "/api/generate", payload, timeout=timeout)
     except Exception as exc:
         warn(f"LLM: запрос не прошёл ({type(exc).__name__}: {exc})")
         return None

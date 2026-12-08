@@ -285,6 +285,15 @@ def _slice_transcripts(cfg: Config, full: list[Segment], candidates: list[Candid
     return transcripts, wavs
 
 
+def _alternate_framing(recipes: list[dict]) -> None:
+    """«Пару клипов так, пару иначе»: при framing_alt клипы по очереди получают первую и вторую раскладку."""
+    for i, r in enumerate(recipes):
+        style = r.get("style") or {}
+        alt = style.get("framing_alt")
+        if alt:
+            r["style"] = {**style, "framing": alt if i % 2 else style.get("framing", "auto")}
+
+
 def visual_recipes(cfg: Config, stream: StreamInfo, features, heat, base: float, span: float, audio_path: Path, work: Path,
                    style: dict | None) -> list[dict]:
     """Музыка, танец, спорт, игра без слов: берём места, где громче и интереснее зрителям. Паузы не режем, музыку не подмешиваем."""
@@ -728,8 +737,10 @@ def process_stream(
         recipe["forced"] = cand.forced
         eligible.append(recipe)
     eligible.sort(key=lambda r: not r.get("forced"))  # моменты клиента — первыми
+    _alternate_framing(eligible)
     if not eligible:
         eligible = visual_recipes(cfg, stream, features, heat, base, span, audio_path, work, style)
+        _alternate_framing(eligible)
     total = min(cfg.count_per_stream, len(eligible))
     done_lock = threading.Lock()
 

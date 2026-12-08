@@ -12,7 +12,7 @@ import re
 from typing import Any
 
 from .config import Config
-from .util import parse_color, parse_timecode
+from .util import log, parse_color, parse_timecode
 
 ASPECTS = {"9:16": (1080, 1920), "4:5": (1080, 1350), "1:1": (1080, 1080), "16:9": (1920, 1080)}
 FONTS = {"montserrat": "Montserrat Black", "russo": "Russo One"}
@@ -30,12 +30,16 @@ STYLE: dict[str, tuple[str, Any, str]] = {
     "subs_all": ("bool", None, "субтитры всех говорящих (иначе только главного)"),
     "hook_on": ("bool", None, "текст-заголовок на плашке в начале"),
     "hook_seconds": ("num", (1, 8), "сколько секунд висит плашка"),
+    "hook_color": ("color", None, "цвет текста плашки-заголовка в начале"),
+    "hook_box": ("bool", None, "тёмный фон под плашкой-заголовком; false — без фона, только буквы с обводкой"),
     "music": ("bool", None, "фоновая музыка"),
     "music_mood": ("enum", ("tense", "hype", "funny", "epic", "chill"), "настроение музыки"),
     "music_db": ("num", (-40, -8), "громкость музыки относительно речи: -26 обычная, -18 громче, -34 тише"),
     "framing": ("enum", ("auto", "split", "full", "cover", "pad_blur", "duo"),
                 "кадр: split — вебка сверху, видео снизу; full — видео на весь экран; cover — на весь экран по лицу; "
                 "pad_blur — видео целиком, размытый фон сверху и снизу; duo — оба собеседника сразу (один сверху, другой снизу)"),
+    "framing_alt": ("enum", ("split", "full", "cover", "pad_blur", "duo"),
+                    "вторая раскладка, если клиент хочет часть клипов одной раскладкой, часть другой: клипы чередуются framing / framing_alt"),
     "zoom": ("num", (1.0, 1.6), "увеличение видео в раскладке pad_blur"),
     "split_ratio": ("num", (0.35, 0.6), "доля вебки в раскладке split"),
     "aspect": ("enum", tuple(ASPECTS), "формат кадра"),
@@ -149,7 +153,7 @@ def clean(changes: Any, *groups: dict) -> dict[str, Any]:
 
 LABEL = {"subs": "субтитры", "subs_color": "цвет субтитров", "subs_accent": "цвет выделения", "subs_size": "размер субтитров",
          "subs_pos": "место субтитров", "subs_upper": "заглавные буквы", "subs_font": "шрифт", "subs_words": "слов на экране",
-         "subs_all": "субтитры всех голосов", "hook_on": "плашка в начале", "hook_seconds": "секунд плашка", "music": "музыка",
+         "subs_all": "субтитры всех голосов", "hook_on": "плашка в начале", "hook_seconds": "секунд плашка", "hook_color": "цвет плашки", "hook_box": "фон плашки", "framing_alt": "вторая раскладка", "music": "музыка",
          "music_mood": "настроение музыки", "music_db": "громкость музыки", "framing": "раскладка", "zoom": "увеличение",
          "split_ratio": "размер вебки", "aspect": "формат", "pace": "вырезка пауз", "speed": "скорость", "punch_zoom": "наезды",
          "brightness": "яркость", "contrast": "контраст", "saturation": "насыщенность", "volume_db": "громкость",
@@ -201,7 +205,7 @@ def apply(cfg: Config, style: dict[str, Any]) -> Config:
     """Копия настроек с учётом стиля клиента."""
     cfg = dataclasses.replace(cfg)
     direct = {"subs": "subs_enabled", "hook_on": "hook_enabled", "hook_seconds": "hook_seconds", "music": "music_enabled",
-              "music_db": "music_level_db", "framing": "framing", "zoom": "zoom", "split_ratio": "split_ratio",
+              "music_db": "music_level_db", "framing": "framing", "hook_color": "hook_color", "hook_box": "hook_box", "zoom": "zoom", "split_ratio": "split_ratio",
               "punch_zoom": "punch_zoom", "progress_bar": "style_progress_bar", "subs_upper": "style_subtitle_upper",
               "subs_color": "style_text", "subs_accent": "style_accent", "subs_size": "subs_scale", "subs_pos": "subs_pos",
               "subs_words": "subs_words", "pace": "pace", "speed": "speed", "brightness": "brightness",
@@ -265,6 +269,10 @@ RULES = (
     "Примеры: «субтитры жёлтые» → subs_color #FFD400; «выделяй слова красным» → subs_accent #FF3B30; «без музыки» → music false; «музыка громкая, мешает, сделай тише» → music_db -34; «музыку погромче» → music_db -18; "
     "«субтитры побольше» → subs_size 1.3; «ускорь немного» → speed 1.15; «без вебки, на весь экран» → framing full; "
     "«чтобы были видны оба / оба собеседника в кадре / двое сразу» → framing duo; "
+    "«только он, без игры» → framing cover; «он сверху, игра снизу» → framing split; "
+    "«пару клипов только он без игры, а пару с игрой» → framing cover и framing_alt split; "
+    "«неоновые субтитры» → subs_color #39FFDF и subs_accent #FF3BF0 (если «не сильно яркие» — приглуши: #7FE8D8 и #E07BE0); "
+    "«заголовок/хук/надпись в начале без фона / без чёрной плашки» → hook_box false; «хук такого же цвета» → hook_color тем же цветом; "
     "«чёрно-белое» → saturation 0; «квадрат» → aspect 1:1; «по одному слову» → subs_words 1; «запикай мат» → censor true; "
     "«с 10 минуты» → range_from 00:10:00; «до 40 секунд» → max_len 40; «убери заголовок» → hook_on false; "
     "«момент на 1:23:40» → moment_at 01:23:40; «где он говорит типа "
@@ -349,13 +357,26 @@ def plain_numbers(text: str) -> dict[str, Any]:
     return out
 
 
+def _ask_patient(cfg: Config, prompt: str, **kw: Any) -> dict | None:
+    """Просьбу клиента не пропускаем: если модель не ответила (на новой машине она ещё прогревается),
+    ждём её и спрашиваем ещё раз с большим запасом времени."""
+    from . import llm
+
+    data = llm._ask(cfg, prompt, **kw)
+    if data is None:
+        log("модель не ответила — похоже, ещё загружается; спрашиваю ещё раз")
+        llm.ensure_server(cfg)
+        data = llm._ask(cfg, prompt, timeout=max(cfg.llm_timeout * 2, 480), **kw)
+    return data
+
+
 def parse_wish(cfg: Config, text: str) -> tuple[dict[str, Any], dict[str, Any], str, str]:
     """Пожелание к заказу → (стиль, заказ, чего не умеем, что поняли)."""
     from . import llm
 
     prompt = (f"Поля:\n{_keys(WISH, STYLE)}\n\n{RULES}\n\n"
               f"Клиент прислал видео на нарезку клипов и написал пожелание:\n<<<\n{text[:1200]}\n>>>")
-    data = llm._ask(cfg, prompt, schema=_schema(WISH, STYLE), system=SYSTEM, temperature=0.0, num_predict=500)
+    data = _ask_patient(cfg, prompt, schema=_schema(WISH, STYLE), system=SYSTEM, temperature=0.0, num_predict=500)
     if data is None:
         return {}, {}, "не получилось разобрать пожелание, сделал как обычно", ""
     style, wish = clean(data.get("changes"), STYLE), clean(data.get("changes"), WISH)
@@ -385,7 +406,7 @@ def parse_edit(cfg: Config, request: str, recipe: dict[str, Any], phrases: list[
               f"{int(start) // 3600}:{int(start) % 3600 // 60:02d}:{int(start) % 60:02d}. Сейчас: {json.dumps(now, ensure_ascii=False)}\n"
               f"Фразы клипа (номер, время от начала клипа):\n{lines[: cfg.llm_ctx]}\n\n"
               f"Клиент просит:\n<<<\n{request[:1200]}\n>>>")
-    data = llm._ask(cfg, prompt, schema=_schema(EDIT, STYLE), system=SYSTEM, temperature=0.0, num_predict=900)
+    data = _ask_patient(cfg, prompt, schema=_schema(EDIT, STYLE), system=SYSTEM, temperature=0.0, num_predict=900)
     if data is None:
         raise RuntimeError("модель не разобрала просьбу")
     style, edit = clean(data.get("changes"), STYLE), clean(data.get("changes"), EDIT)
