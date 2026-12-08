@@ -294,6 +294,10 @@ def download_audio(
         skip_download=False,
         concurrent_fragment_downloads=8,
         http_chunk_size=10 << 20,
+        # Записи Twitch теперь в fMP4-HLS: встроенный загрузчик падает «Initialization fragment found after
+        # media fragments», ffmpeg качает их нормально. YouTube отдаёт звук по https, его это не касается.
+        external_downloader={"m3u8": "ffmpeg"},
+        ffmpeg_location=ffmpeg(),
     )
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([url])
