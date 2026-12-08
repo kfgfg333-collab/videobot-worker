@@ -336,6 +336,8 @@ def download_section(
     start = max(0.0, start)
     end = max(start + 1.0, end)
     h = int(max_height)
+    if "twitch.tv" in url:
+        return _hls_section(url, start, end, base, h, video_only)
     if video_only:
         fmt = f"bv*[height<={h}][ext=mp4]/bv*[height<={h}]/b[height<={h}]/b"
     else:
@@ -364,3 +366,82 @@ def download_section(
         if candidate.suffix.lower() in (".mp4", ".mkv", ".webm"):
             return candidate
     raise RuntimeError(f"фрагмент {start:.0f}-{end:.0f} не скачался")
+
+
+def _hls_section(url: str, start: float, end: float, base: Path, h: int, video_only: bool) -> Path:
+    """Отрезок записи Twitch: сами качаем только нужные куски HLS и режем уже скачанный файл.
+
+    Записи Twitch теперь в fMP4-HLS: встроенный загрузчик yt-dlp на них падает, а ffmpeg 4.4 (стоит на машинах)
+    при перемотке по такому плейлисту отдаёт пустой файл. Локальный файл он режет нормально.
+    """
+    import concurrent.futures
+    from urllib.parse import urljoin
+
+    import requests
+
+    with yt_dlp.YoutubeDL(_ydl_opts(skip_download=True)) as ydl:
+        info = ydl.extract_info(url, download=False)
+    fmts = [f for f in info.get("formats") or []
+            if f.get("protocol", "").startswith("m3u8") and f.get("vcodec") not in (None, "none")]
+    if not fmts:
+        raise RuntimeError("у записи нет видеопотока")
+    fit = [f for f in fmts if (f.get("height") or 0) <= h] or fmts
+    fmt = max(fit, key=lambda f: ((f.get("height") or 0), f.get("tbr") or 0))
+    session = requests.Session()
+    proxy = os.environ.get("CS2CLIPS_PROXY")
+    if proxy:
+        session.proxies = {"http": proxy, "https": proxy}
+    playlist_url = fmt["url"]
+    text = session.get(playlist_url, timeout=30).text
+
+    # Разбор плейлиста: (время начала, длительность, адрес куска, адрес init-куска)
+    pieces: list[tuple[float, float, str, str | None]] = []
+    t, dur, init = 0.0, None, None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("#EXT-X-MAP:"):
+            m = line.split('URI="', 1)
+            init = urljoin(playlist_url, m[1].split('"', 1)[0]) if len(m) > 1 else None
+        elif line.startswith("#EXTINF:"):
+            dur = float(line[8:].split(",", 1)[0] or 0)
+        elif line and not line.startswith("#") and dur is not None:
+            pieces.append((t, dur, urljoin(playlist_url, line), init))
+            t, dur = t + dur, None
+    need = [p for p in pieces if p[0] + p[1] > start - 0.5 and p[0] < end + 0.5]
+    if not need:
+        raise RuntimeError(f"фрагмент {start:.0f}-{end:.0f} вне записи (длина {t:.0f} c)")
+
+    def get(u: str) -> bytes:
+        for attempt in range(3):
+            try:
+                r = session.get(u, timeout=60)
+                r.raise_for_status()
+                return r.content
+            except Exception:  # noqa: BLE001
+                if attempt == 2:
+                    raise
+                time.sleep(1 + attempt)
+        return b""
+
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        datas = list(pool.map(get, [p[2] for p in need]))
+        inits = {u: get(u) for u in {p[3] for p in need if p[3]}}
+    raw = base.with_name("segment_raw.mp4" if need[0][3] else "segment_raw.ts")
+    with open(raw, "wb") as out:
+        last_init = None
+        for p, data in zip(need, datas):
+            if p[3] and p[3] != last_init:  # init-кусок перед первым куском и при его смене
+                out.write(inits[p[3]])
+                last_init = p[3]
+            out.write(data)
+
+    out_path = base.with_suffix(".mp4")
+    cmd = [ffmpeg(), "-v", "error", "-nostdin", "-y", "-i", str(raw), "-ss", f"{start - need[0][0]:.3f}",
+           "-t", f"{end - start:.3f}", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-r", "30"]
+    cmd += ["-an"] if video_only else ["-c:a", "aac", "-b:a", "192k"]
+    run([*cmd, "-movflags", "+faststart", str(out_path)], timeout=900)
+    try:
+        raw.unlink()
+    except OSError:
+        pass
+    return out_path
